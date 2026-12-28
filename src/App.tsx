@@ -188,10 +188,14 @@ export default function App() {
       .then(async (res) => {
         const contentType = res.headers.get('content-type') || '';
         const text = await res.text();
-        if (contentType.toLowerCase().includes('text/html') || /<title>\s*Cookie check\s*<\/title>/i.test(text)) {
+        const isRunAppHost =
+          typeof window !== 'undefined' &&
+          (window.location.hostname.toLowerCase() === 'run.app' ||
+            window.location.hostname.toLowerCase().endsWith('.run.app'));
+        if (isRunAppHost && /<title>\s*Cookie check\s*<\/title>/i.test(text)) {
           return { cookieCheckBlocked: true as const };
         }
-        if (!res.ok) return null;
+        if (contentType.toLowerCase().includes('text/html') || !res.ok) return null;
         return JSON.parse(text) as {
           cookieCheckBlocked?: false;
           hasGeminiKey?: boolean;

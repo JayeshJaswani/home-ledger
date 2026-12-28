@@ -1,0 +1,20 @@
+[build]
+  command = "npm run build"
+  publish = "dist"
+  functions = "netlify/functions"
+
+[functions]
+  node_bundler = "esbuild"
+  external_node_modules = ["sharp", "heic-convert"]
+  included_files = ["firebase-applet-config.json"]
+
+[[redirects]]
+  from = "/api/receipts/parse"
+  to = "/.netlify/functions/receipts-parse"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200

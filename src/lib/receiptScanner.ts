@@ -125,8 +125,29 @@ async function sendParseRequest(params: {
   });
 }
 
+function isPreviewRunAppHost(): boolean {
+  if (typeof window === 'undefined') return false;
+  const host = window.location.hostname.toLowerCase();
+  return host === 'run.app' || host.endsWith('.run.app');
+}
+
 function isCookieCheckHtml(body: string): boolean {
-  return /<title>\s*Cookie check\s*<\/title>/i.test(body);
+  return isPreviewRunAppHost() && /<title>\s*Cookie check\s*<\/title>/i.test(body);
+}
+
+function extractHtmlErrorSummary(body: string): string {
+  const titleMatch = body.match(/<title>([^<]+)<\/title>/i);
+  const title = titleMatch?.[1]?.trim();
+  const stripped = body
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (title && stripped && !stripped.toLowerCase().startsWith(title.toLowerCase())) {
+    return `${title} — ${stripped}`.slice(0, 200);
+  }
+  return (stripped || title || '').slice(0, 200);
 }
 
 function looksLikeHtmlResponse(contentType: string | null, body: string): boolean {
@@ -376,13 +397,20 @@ export async function parseReceiptImageFile(params: {
         throw cookieErr;
       }
 
+      const htmlSummary = extractHtmlErrorSummary(rawBody);
+      const statusLabel = response.statusText
+        ? `${response.status} ${response.statusText}`
+        : String(response.status || 502);
       const htmlErr = new ReceiptScanError({
         status: response.status || 502,
         code: 'HTML_ERROR_RESPONSE',
-        serverMessage: `The server returned an HTML page (HTTP ${response.status}) instead of receipt JSON. Refresh the page and tap Retry.`,
+        serverMessage: htmlSummary
+          ? `Server returned HTML (${statusLabel}) from /api/receipts/parse: ${htmlSummary}`
+          : `Server returned HTML (${statusLabel}) instead of JSON from /api/receipts/parse.`,
       });
       console.error('[scanner] Unexpected HTML response from /api/receipts/parse:', {
         status: response.status,
+        statusText: response.statusText,
         preview: rawBody.slice(0, 240),
       });
       throw htmlErr;
