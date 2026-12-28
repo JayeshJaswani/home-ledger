@@ -1,0 +1,389 @@
+{
+  "entities": {
+    "AccountLedger": {
+      "title": "Account Ledger",
+      "description": "Root document for the signed-in family account ledger.",
+      "type": "object",
+      "properties": {
+        "ledgerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ledgerName", "createdAt", "updatedAt"]
+    },
+    "LedgerMeta": {
+      "title": "Ledger Meta",
+      "description": "Tracks one-time initial sample seeding state for the account.",
+      "type": "object",
+      "properties": {
+        "seeded": {
+          "type": "boolean"
+        },
+        "seededByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["seeded", "seededByUid", "createdAt", "updatedAt"]
+    },
+    "Receipt": {
+      "title": "Receipt",
+      "description": "Household bill header with merchant, date, payment breakdown, and AED totals.",
+      "type": "object",
+      "properties": {
+        "merchant": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "purchaseDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 40
+        },
+        "currency": {
+          "type": "string",
+          "enum": ["AED"]
+        },
+        "paymentMethod": {
+          "type": "string",
+          "enum": ["cash", "card", "split", "unknown"]
+        },
+        "paymentBreakdown": {
+          "type": "object"
+        },
+        "subtotal": {
+          "type": "number"
+        },
+        "tax": {
+          "type": "number"
+        },
+        "taxInclusive": {
+          "type": "boolean"
+        },
+        "total": {
+          "type": "number"
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "imageUrl": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 2048
+        },
+        "imagePath": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "createdByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "merchant",
+        "purchaseDate",
+        "currency",
+        "paymentMethod",
+        "paymentBreakdown",
+        "subtotal",
+        "tax",
+        "total",
+        "notes",
+        "createdByUid",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LineItem": {
+      "title": "Line Item",
+      "description": "Individual bill item belonging to a receipt.",
+      "type": "object",
+      "properties": {
+        "receiptId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "rawName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "cleanName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "quantity": {
+          "type": "number"
+        },
+        "unitPrice": {
+          "type": "number"
+        },
+        "lineTotal": {
+          "type": "number"
+        },
+        "category": {
+          "type": "string",
+          "enum": ["Groceries", "Household", "Utilities", "Personal"]
+        },
+        "subType": {
+          "type": "string",
+          "enum": [
+            "Dairy",
+            "Plant Protein",
+            "Produce",
+            "Sauces & Condiments",
+            "Grains & Bakery",
+            "Beverages",
+            "Pantry",
+            "Cleaning",
+            "Paper & Supplies",
+            "Kitchen",
+            "Electricity & Water",
+            "Internet & Phone",
+            "Health",
+            "Toiletries"
+          ]
+        },
+        "createdByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "receiptId",
+        "rawName",
+        "cleanName",
+        "quantity",
+        "unitPrice",
+        "lineTotal",
+        "category",
+        "subType",
+        "createdByUid",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "BudgetPeriod": {
+      "title": "Budget Period",
+      "description": "Monthly or weekly household budget target and rollover configuration.",
+      "type": "object",
+      "properties": {
+        "periodType": {
+          "type": "string",
+          "enum": ["monthly", "weekly"]
+        },
+        "periodKey": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 20,
+          "pattern": "^[0-9]{4}-(W?[0-9]{2})$"
+        },
+        "budgetAmount": {
+          "type": "number"
+        },
+        "rolloverEnabled": {
+          "type": "boolean"
+        },
+        "rolloverMode": {
+          "type": "string",
+          "enum": ["full", "capped", "none"]
+        },
+        "rolloverCapAmount": {
+          "type": "number"
+        },
+        "deficitRolloverEnabled": {
+          "type": "boolean"
+        },
+        "carriedInAmount": {
+          "type": "number"
+        },
+        "carriedOutAmount": {
+          "type": "number"
+        },
+        "createdByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "periodType",
+        "periodKey",
+        "budgetAmount",
+        "rolloverEnabled",
+        "rolloverMode",
+        "rolloverCapAmount",
+        "deficitRolloverEnabled",
+        "carriedInAmount",
+        "carriedOutAmount",
+        "createdByUid",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ItemAlias": {
+      "title": "Item Alias",
+      "description": "Learned mapping from normalized item name to Category and Type.",
+      "type": "object",
+      "properties": {
+        "normalizedName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "category": {
+          "type": "string",
+          "enum": ["Groceries", "Household", "Utilities", "Personal"]
+        },
+        "subType": {
+          "type": "string",
+          "enum": [
+            "Dairy",
+            "Plant Protein",
+            "Produce",
+            "Sauces & Condiments",
+            "Grains & Bakery",
+            "Beverages",
+            "Pantry",
+            "Cleaning",
+            "Paper & Supplies",
+            "Kitchen",
+            "Electricity & Water",
+            "Internet & Phone",
+            "Health",
+            "Toiletries"
+          ]
+        },
+        "createdByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "normalizedName",
+        "displayName",
+        "category",
+        "subType",
+        "createdByUid",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/AccountLedger" },
+      "description": "Root document for the signed-in family account."
+    },
+    "/users/{uid}/meta/{metaId}": {
+      "schema": { "$ref": "#/entities/LedgerMeta" },
+      "description": "One-time initial sample seeding flag."
+    },
+    "/users/{uid}/receipts/{receiptId}": {
+      "schema": { "$ref": "#/entities/Receipt" },
+      "description": "Receipts for the signed-in account."
+    },
+    "/users/{uid}/lineItems/{itemId}": {
+      "schema": { "$ref": "#/entities/LineItem" },
+      "description": "Line items for the signed-in account."
+    },
+    "/users/{uid}/budgetPeriods/{periodId}": {
+      "schema": { "$ref": "#/entities/BudgetPeriod" },
+      "description": "Monthly and weekly budget periods for the signed-in account."
+    },
+    "/users/{uid}/itemAliases/{aliasId}": {
+      "schema": { "$ref": "#/entities/ItemAlias" },
+      "description": "Learned item-to-category aliases for the signed-in account."
+    }
+  }
+}
