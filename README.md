@@ -85,6 +85,12 @@ Configure locally in `.env` and on **Netlify → Site configuration → Environm
 
 ---
 
+## Git Diagram
+
+[![Architecture diagram of jayeshjaswani/home-ledger](https://gitdiagram.com/jayeshjaswani/home-ledger/diagram.png)](https://gitdiagram.com/jayeshjaswani/home-ledger?utm_source=readme&utm_medium=picture)
+
+---
+
 ## License
 
 Portfolio / Private Household Project — © Jayesh Jaswani
