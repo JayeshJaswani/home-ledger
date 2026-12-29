@@ -47,11 +47,13 @@
     "@types/express": "^4.17.21"
   },
   "overrides": {
+    "jose": "^5.10.0",
     "jwks-rsa": {
       "jose": "^5.10.0"
     }
   },
   "resolutions": {
+    "jose": "^5.10.0",
     "jwks-rsa/jose": "^5.10.0"
   }
 }
