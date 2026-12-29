@@ -115,7 +115,7 @@ async function sendParseRequest(params: {
 
   return fetch('/api/receipts/parse', {
     method: 'POST',
-    credentials: 'include',
+    credentials: isPreviewRunAppHost() ? 'include' : 'same-origin',
     headers: {
       Authorization: `Bearer ${params.token}`,
       Accept: 'application/json',
@@ -127,8 +127,7 @@ async function sendParseRequest(params: {
 
 function isPreviewRunAppHost(): boolean {
   if (typeof window === 'undefined') return false;
-  const host = window.location.hostname.toLowerCase();
-  return host === 'run.app' || host.endsWith('.run.app');
+  return window.location.hostname.toLowerCase().endsWith('.run.app');
 }
 
 function isCookieCheckHtml(body: string): boolean {
@@ -159,6 +158,7 @@ function looksLikeHtmlResponse(contentType: string | null, body: string): boolea
 }
 
 async function tryRefreshPreviewCookie(signal: AbortSignal): Promise<boolean> {
+  if (!isPreviewRunAppHost()) return false;
   try {
     const res = await fetch(`/api/health?cookieRefresh=${Date.now()}`, {
       method: 'GET',

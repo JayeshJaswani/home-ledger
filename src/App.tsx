@@ -180,18 +180,18 @@ export default function App() {
     if (!firebaseConfigStatus.isValid || firebaseInitError) return;
     let cancelled = false;
 
+    const isRunAppHost =
+      typeof window !== 'undefined' &&
+      window.location.hostname.toLowerCase().endsWith('.run.app');
+
     fetch('/api/health', {
-      credentials: 'include',
+      credentials: isRunAppHost ? 'include' : 'same-origin',
       cache: 'no-store',
       headers: { Accept: 'application/json' },
     })
       .then(async (res) => {
         const contentType = res.headers.get('content-type') || '';
         const text = await res.text();
-        const isRunAppHost =
-          typeof window !== 'undefined' &&
-          (window.location.hostname.toLowerCase() === 'run.app' ||
-            window.location.hostname.toLowerCase().endsWith('.run.app'));
         if (isRunAppHost && /<title>\s*Cookie check\s*<\/title>/i.test(text)) {
           return { cookieCheckBlocked: true as const };
         }
@@ -209,9 +209,11 @@ export default function App() {
       .then((health) => {
         if (cancelled || !health) return;
         if ('cookieCheckBlocked' in health && health.cookieCheckBlocked) {
-          setServerHealthDiagnostic(
-            'The browser preview host is blocking background API cookies (Cookie check). Open this app in a new tab or allow third-party cookies for *.run.app so receipt scanning can reach the server.'
-          );
+          if (isRunAppHost) {
+            setServerHealthDiagnostic(
+              'The browser preview host is blocking background API cookies (Cookie check). Open this app in a new tab or allow third-party cookies for *.run.app so receipt scanning can reach the server.'
+            );
+          }
           return;
         }
         if (health.storageBucketAvailable === false) {
