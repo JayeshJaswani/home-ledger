@@ -6,12 +6,10 @@ A household expense-tracking Progressive Web App (PWA) engineered for fast mobil
 
 ## Live Status Trackers
 
-[![Netlify Status](https://api.netlify.com/api/v1/badges/YOUR_NETLIFY_SITE_ID/deploy-status)](https://app.netlify.com/sites/YOUR_NETLIFY_SITE_NAME/deploys)
+[![Netlify Status](https://api.netlify.com/api/v1/badges/2ca03cf3-678a-494c-9983-111d5ea3de18/deploy-status)](https://app.netlify.com/projects/jaswani-home-ledger/deploys)
 [![AI Receipt Parser (Gemini)](https://img.shields.io/badge/AI%20Parser%20(Gemini)-Live%20via%20Netlify%20Functions-4285F4?logo=google&logoColor=white)](https://status.cloud.google.com/)
 [![Firebase Status](https://img.shields.io/badge/Firebase%20%26%20Storage-Live%20Status-FFCA28?logo=firebase&logoColor=black)](https://status.firebase.google.com/)
 [![GitHub Last Sync](https://img.shields.io/github/last-commit/JayeshJaswani/home-ledger?label=Last%20Sync)](https://github.com/JayeshJaswani/home-ledger)
-
-> **Quick Badge Setup:** Replace `YOUR_NETLIFY_SITE_ID` and `YOUR_NETLIFY_SITE_NAME` with the snippet from **Netlify → Site configuration → General → Status badges** so the Netlify badge updates automatically on every deploy.
 
 | Component | Role in Home Ledger | Real-Time Status |
 | :--- | :--- | :--- |
