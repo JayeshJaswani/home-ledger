@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut, User } from 'firebase/auth';
-import { AlertTriangle, BookOpen, Camera, LogOut, TrendingUp } from 'lucide-react';
+import { AlertTriangle, BookOpen, Camera, LogOut, Menu, Plus, TrendingUp, X } from 'lucide-react';
 import {
   auth,
   db,
@@ -140,10 +140,15 @@ export default function App() {
 
   const [scanNotice, setScanNotice] = useState<string | null>(null);
   const [ledgerBanner, setLedgerBanner] = useState<string | null>(null);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [serverHealthDiagnostic, setServerHealthDiagnostic] = useState<string | null>(
     firebaseConfigStatus.warningMessage
   );
 
+  const mobileMenuButtonRef = useRef<HTMLButtonElement | null>(null);
+  const mobileDrawerRef = useRef<HTMLElement | null>(null);
+  const mobileDrawerCloseRef = useRef<HTMLButtonElement | null>(null);
+  const wasMobileMenuOpenRef = useRef(false);
   const batchQueue = useReceiptBatchQueue();
   const autoOpenedSingleIdRef = useRef<string | null>(null);
   const activeDraftPreviewRef = useRef<string | null>(null);
@@ -174,6 +179,70 @@ export default function App() {
       cleanupDraftPreviewUrl();
     };
   }, []);
+
+  useEffect(() => {
+    if (!mobileMenuOpen) {
+      if (wasMobileMenuOpenRef.current) {
+        wasMobileMenuOpenRef.current = false;
+        mobileMenuButtonRef.current?.focus();
+      }
+      return;
+    }
+
+    wasMobileMenuOpenRef.current = true;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+
+    const focusFrame = window.requestAnimationFrame(() => {
+      mobileDrawerCloseRef.current?.focus();
+    });
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setMobileMenuOpen(false);
+        return;
+      }
+
+      if (event.key === 'Tab' && mobileDrawerRef.current) {
+        const focusables = Array.from(
+          mobileDrawerRef.current.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+          )
+        );
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const activeEl = document.activeElement;
+
+        if (event.shiftKey) {
+          if (activeEl === first || !mobileDrawerRef.current.contains(activeEl)) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (activeEl === last || !mobileDrawerRef.current.contains(activeEl)) {
+          event.preventDefault();
+          first.focus();
+        }
+      }
+    };
+
+    const desktopMediaQuery = window.matchMedia('(min-width: 768px)');
+    const handleViewportChange = (event: MediaQueryListEvent) => {
+      if (event.matches) {
+        setMobileMenuOpen(false);
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    desktopMediaQuery.addEventListener('change', handleViewportChange);
+
+    return () => {
+      window.cancelAnimationFrame(focusFrame);
+      document.body.style.overflow = previousOverflow;
+      window.removeEventListener('keydown', handleKeyDown);
+      desktopMediaQuery.removeEventListener('change', handleViewportChange);
+    };
+  }, [mobileMenuOpen]);
 
   // 0. Check server /api/health Firebase & Gemini alignment
   useEffect(() => {
@@ -274,6 +343,7 @@ export default function App() {
           autoOpenedSingleIdRef.current = null;
           setEditor({ open: false });
           setCreateMonthOpen(false);
+          setMobileMenuOpen(false);
           setLedgerReady(false);
           setReceipts([]);
           setLineItems([]);
@@ -367,6 +437,7 @@ export default function App() {
     cleanupDraftPreviewUrl();
     setRetryScanError(null);
     setRetryingStrongerModel(false);
+    setMobileMenuOpen(false);
     setEditor({ open: false });
     if (nextTab) {
       setActiveTab(nextTab);
@@ -506,6 +577,7 @@ export default function App() {
   };
 
   const handleSignOut = async () => {
+    setMobileMenuOpen(false);
     closeEditor();
     setCreateMonthOpen(false);
     if (auth) {
@@ -1088,15 +1160,32 @@ export default function App() {
       </a>
 
       {/* Top Navigation Bar */}
-      <header className="sticky top-0 z-30 bg-[#FAF8F4]/95 backdrop-blur-sm border-b border-[#E5E0D8]">
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-14 md:h-16 flex items-center justify-between gap-4 sm:gap-8">
-          <button
-            type="button"
-            onClick={() => closeEditor('ledger')}
-            className="font-display text-xl font-bold tracking-tight text-[#1C201E] whitespace-nowrap shrink-0 text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1E6B4B] rounded"
-          >
-            Home Ledger
-          </button>
+      <header
+        aria-hidden={mobileMenuOpen || undefined}
+        className="sticky top-0 z-30 bg-[#FAF8F4]/95 backdrop-blur-sm border-b border-[#E5E0D8] pt-[env(safe-area-inset-top)]"
+      >
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-14 md:h-16 flex items-center justify-between gap-3 sm:gap-8">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+            <button
+              ref={mobileMenuButtonRef}
+              type="button"
+              onClick={() => setMobileMenuOpen((prev) => !prev)}
+              aria-expanded={mobileMenuOpen}
+              aria-controls="mobile-nav-drawer"
+              aria-label={mobileMenuOpen ? 'Close navigation menu' : 'Open navigation menu'}
+              className="md:hidden min-w-[44px] min-h-[44px] -ml-2 inline-flex items-center justify-center rounded-lg text-[#1C201E] hover:bg-[#EFEBE2] transition-colors shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1E6B4B]"
+            >
+              <Menu className="w-6 h-6" aria-hidden="true" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => closeEditor('ledger')}
+              className="font-display text-lg sm:text-xl font-bold tracking-tight text-[#1C201E] whitespace-nowrap shrink-0 text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1E6B4B] rounded"
+            >
+              Home Ledger
+            </button>
+          </div>
 
           <nav aria-label="Primary navigation" className="hidden md:flex items-center gap-6">
             {TABS.map((tab) => {
@@ -1125,7 +1214,7 @@ export default function App() {
               onClick={handleSignOut}
               aria-label={`Sign out (${user.email ?? 'account'})`}
               title={`Signed in as ${user.email ?? 'Google User'} — Sign out`}
-              className="min-h-[44px] px-3 py-2 rounded-lg border border-[#DCD6CC] bg-white text-sm font-medium text-[#525853] hover:text-[#1C201E] hover:bg-[#F3EFE7] transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              className="min-h-[44px] px-3 py-2 rounded-lg border border-[#DCD6CC] bg-white text-sm font-medium text-[#525853] hover:text-[#1C201E] hover:bg-[#F3EFE7] transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1E6B4B]"
             >
               <LogOut className="w-4 h-4" aria-hidden="true" />
               <span className="hidden sm:inline">Sign out</span>
@@ -1134,7 +1223,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => closeEditor('scan')}
-              className="min-h-[44px] px-4 py-2 rounded-lg bg-[#1E6B4B] text-white text-base font-semibold hover:bg-[#17543B] transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1E6B4B]"
+              className="min-h-[44px] px-3 sm:px-4 py-2 rounded-lg bg-[#1E6B4B] text-white text-sm sm:text-base font-semibold hover:bg-[#17543B] transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1E6B4B]"
             >
               + Add Bill
             </button>
@@ -1145,7 +1234,8 @@ export default function App() {
       {/* Main Content */}
       <main
         id="main-content"
-        className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 pt-6 pb-24 md:pb-12"
+        aria-hidden={mobileMenuOpen || undefined}
+        className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 pt-6 pb-[calc(9rem+env(safe-area-inset-bottom))] md:pb-12"
       >
         {syncError && (
           <div
@@ -1288,38 +1378,108 @@ export default function App() {
         onClose={() => setCreateMonthOpen(false)}
       />
 
-      {/* Mobile Bottom Tab Bar */}
-      <nav
-        aria-label="Mobile navigation"
-        className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-[#E5E0D8]"
+      {/* Mobile Slide-Out Navigation Drawer */}
+      <div
+        className={`md:hidden fixed inset-0 z-50 transition-[visibility] duration-200 ${
+          mobileMenuOpen ? 'visible pointer-events-auto' : 'invisible pointer-events-none'
+        }`}
+        aria-hidden={!mobileMenuOpen}
       >
-        <div className="grid grid-cols-3 h-16">
-          {TABS.map((tab) => {
-            const Icon = tab.icon;
-            const active = !editor.open && activeTab === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => closeEditor(tab.id)}
-                aria-current={active ? 'page' : undefined}
-                className={`min-h-[44px] flex flex-col items-center justify-center gap-1 px-1 transition-colors focus-visible:outline-2 focus-visible:outline-inset focus-visible:outline-[#1E6B4B] ${
-                  active ? 'text-[#1E6B4B] font-semibold' : 'text-[#525853]'
-                }`}
-              >
-                <Icon
-                  className="w-5 h-5 shrink-0"
-                  strokeWidth={active ? 2.4 : 1.9}
-                  aria-hidden="true"
-                />
-                <span className="text-xs leading-none whitespace-nowrap truncate max-w-full">
-                  {tab.label}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      </nav>
+        {/* Backdrop */}
+        <div
+          onClick={() => setMobileMenuOpen(false)}
+          aria-hidden="true"
+          className={`fixed inset-0 bg-[#1C201E]/45 backdrop-blur-[1px] transition-opacity duration-200 ${
+            mobileMenuOpen ? 'opacity-100' : 'opacity-0'
+          }`}
+        />
+
+        {/* Slide-Out Panel */}
+        <aside
+          ref={mobileDrawerRef}
+          id="mobile-nav-drawer"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Mobile navigation menu"
+          className={`relative z-10 w-[min(82vw,20rem)] max-w-xs h-full bg-[#FAF8F4] border-r border-[#E5E0D8] shadow-2xl flex flex-col pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] transition-transform duration-200 ease-out ${
+            mobileMenuOpen ? 'translate-x-0' : '-translate-x-full'
+          }`}
+        >
+          <div className="px-4 py-3.5 border-b border-[#E5E0D8] flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <p className="font-display text-lg font-bold tracking-tight text-[#1C201E]">
+                Home Ledger
+              </p>
+              {user.email && (
+                <p className="text-xs text-[#525853] truncate">{user.email}</p>
+              )}
+            </div>
+            <button
+              ref={mobileDrawerCloseRef}
+              type="button"
+              tabIndex={mobileMenuOpen ? 0 : -1}
+              onClick={() => setMobileMenuOpen(false)}
+              aria-label="Close navigation menu"
+              className="min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-lg text-[#525853] hover:text-[#1C201E] hover:bg-[#EFEBE2] transition-colors shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1E6B4B]"
+            >
+              <X className="w-5 h-5" aria-hidden="true" />
+            </button>
+          </div>
+
+          <nav
+            aria-label="Mobile navigation"
+            className="flex-1 overflow-y-auto px-3 py-4 space-y-1.5"
+          >
+            {TABS.map((tab) => {
+              const Icon = tab.icon;
+              const active = !editor.open && activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  tabIndex={mobileMenuOpen ? 0 : -1}
+                  onClick={() => closeEditor(tab.id)}
+                  aria-current={active ? 'page' : undefined}
+                  className={`w-full min-h-[48px] px-3.5 py-3 rounded-xl flex items-center gap-3 text-left text-base transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1E6B4B] ${
+                    active
+                      ? 'bg-[#EBF5F0] text-[#1E6B4B] border border-[#B7DEC9] font-semibold'
+                      : 'text-[#1C201E] hover:bg-[#EFEBE2] border border-transparent font-medium'
+                  }`}
+                >
+                  <Icon
+                    className="w-5 h-5 shrink-0"
+                    strokeWidth={active ? 2.3 : 1.9}
+                    aria-hidden="true"
+                  />
+                  <span className="truncate">{tab.label}</span>
+                </button>
+              );
+            })}
+          </nav>
+
+          <div className="px-4 py-4 border-t border-[#E5E0D8] space-y-2.5">
+            <button
+              type="button"
+              tabIndex={mobileMenuOpen ? 0 : -1}
+              onClick={() => closeEditor('scan')}
+              className="w-full min-h-[46px] px-4 py-2.5 rounded-xl bg-[#1E6B4B] text-white text-base font-semibold hover:bg-[#17543B] transition-colors inline-flex items-center justify-center gap-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1E6B4B]"
+            >
+              <Plus className="w-4 h-4" aria-hidden="true" />
+              <span>Add Bill</span>
+            </button>
+
+            <button
+              type="button"
+              tabIndex={mobileMenuOpen ? 0 : -1}
+              onClick={handleSignOut}
+              className="w-full min-h-[44px] px-4 py-2 rounded-xl border border-[#DCD6CC] bg-white text-sm font-medium text-[#525853] hover:text-[#1C201E] hover:bg-[#F3EFE7] transition-colors inline-flex items-center justify-center gap-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1E6B4B]"
+            >
+              <LogOut className="w-4 h-4" aria-hidden="true" />
+              <span>Sign out</span>
+            </button>
+          </div>
+        </aside>
+      </div>
     </div>
   );
 }
