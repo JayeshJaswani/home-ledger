@@ -130,23 +130,45 @@ function isPreviewRunAppHost(): boolean {
   return window.location.hostname.toLowerCase().endsWith('.run.app');
 }
 
+function extractPlainTextFromHtmlDocument(body: string): {
+  title: string;
+  bodyText: string;
+} {
+  const bounded = body.slice(0, 32_768);
+  if (typeof DOMParser !== 'undefined') {
+    const doc = new DOMParser().parseFromString(bounded, 'text/html');
+    const title = (doc.title || '').replace(/\s+/g, ' ').trim();
+    const inertNodes = doc.querySelectorAll('script, style, noscript, template');
+    for (let i = 0; i < inertNodes.length; i += 1) {
+      inertNodes[i].remove();
+    }
+    const bodyText = (doc.body?.textContent || '').replace(/\s+/g, ' ').trim();
+    return { title, bodyText };
+  }
+
+  // Non-DOM fallback: extract <title> using index lookups without HTML-filtering regexes
+  const lower = bounded.toLowerCase();
+  const titleStart = lower.indexOf('<title>');
+  const titleEnd = titleStart !== -1 ? lower.indexOf('</title>', titleStart + 7) : -1;
+  const title =
+    titleStart !== -1 && titleEnd !== -1
+      ? bounded.slice(titleStart + 7, titleEnd).replace(/\s+/g, ' ').trim()
+      : '';
+  return { title, bodyText: '' };
+}
+
 function isCookieCheckHtml(body: string): boolean {
-  return isPreviewRunAppHost() && /<title>\s*Cookie check\s*<\/title>/i.test(body);
+  if (!isPreviewRunAppHost()) return false;
+  const { title } = extractPlainTextFromHtmlDocument(body);
+  return title.toLowerCase() === 'cookie check';
 }
 
 function extractHtmlErrorSummary(body: string): string {
-  const titleMatch = body.match(/<title>([^<]+)<\/title>/i);
-  const title = titleMatch?.[1]?.trim();
-  const stripped = body
-    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (title && stripped && !stripped.toLowerCase().startsWith(title.toLowerCase())) {
-    return `${title} — ${stripped}`.slice(0, 200);
+  const { title, bodyText } = extractPlainTextFromHtmlDocument(body);
+  if (title && bodyText && !bodyText.toLowerCase().startsWith(title.toLowerCase())) {
+    return `${title} — ${bodyText}`.slice(0, 200);
   }
-  return (stripped || title || '').slice(0, 200);
+  return (bodyText || title || '').slice(0, 200);
 }
 
 function looksLikeHtmlResponse(contentType: string | null, body: string): boolean {

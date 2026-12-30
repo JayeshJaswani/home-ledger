@@ -5,6 +5,7 @@ import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import multer from 'multer';
+import rateLimit from 'express-rate-limit';
 import {
   buildServerReceiptStoragePath,
   firebaseProjectId,
@@ -57,9 +58,44 @@ async function requireFirebaseAuth(
 async function startServer() {
   const app = express();
   const httpServer = http.createServer(app);
+  httpServer.headersTimeout = 20_000;
+  httpServer.requestTimeout = 60_000;
   app.set('trust proxy', 1);
 
-  app.use('/api', (_req: Request, res: Response, next: NextFunction) => {
+  const apiRateLimiter = rateLimit({
+    windowMs: 60_000,
+    limit: 120,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    handler: (_req: Request, res: Response) => {
+      res.status(429).json({
+        error: 'Too many requests. Please wait a moment and try again.',
+        code: 'RATE_LIMITED',
+      });
+    },
+  });
+
+  const receiptParseRateLimiter = rateLimit({
+    windowMs: 60_000,
+    limit: 30,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    handler: (_req: Request, res: Response) => {
+      res.status(429).json({
+        error: 'Too many receipt scan requests. Please wait a minute and try again.',
+        code: 'RATE_LIMITED',
+      });
+    },
+  });
+
+  const spaFallbackRateLimiter = rateLimit({
+    windowMs: 60_000,
+    limit: 240,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+  });
+
+  app.use('/api', apiRateLimiter, (_req: Request, res: Response, next: NextFunction) => {
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
     next();
@@ -122,6 +158,7 @@ async function startServer() {
 
   app.post(
     '/api/receipts/parse',
+    receiptParseRateLimiter,
     requireFirebaseAuth,
     (req: Request, res: Response, next: NextFunction) => {
       upload.single('image')(req, res, (err: unknown) => {
@@ -263,7 +300,7 @@ async function startServer() {
   } else {
     const distDir = path.resolve(__dirname, 'dist');
     app.use(express.static(distDir));
-    app.get(/^(?!\/api\/).*/, (_req: Request, res: Response) => {
+    app.get(/^(?!\/api\/).*/, spaFallbackRateLimiter, (_req: Request, res: Response) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }

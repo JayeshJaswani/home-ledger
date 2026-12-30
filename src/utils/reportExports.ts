@@ -465,8 +465,18 @@ export function buildExportDataset(params: {
 }
 
 // --- CSV Generator ---
+const CSV_FORMULA_PREFIX_RE = /^[=+\-@\t\r]/;
+
+function sanitizeCsvFormulaCell(raw: string): string {
+  if (CSV_FORMULA_PREFIX_RE.test(raw)) {
+    return `'${raw}`;
+  }
+  return raw;
+}
+
 function escapeCsvCell(value: string | number): string {
-  const str = String(value ?? '');
+  const raw = String(value ?? '');
+  const str = sanitizeCsvFormulaCell(raw);
   if (/[",\r\n]/.test(str)) {
     return `"${str.replace(/"/g, '""')}"`;
   }

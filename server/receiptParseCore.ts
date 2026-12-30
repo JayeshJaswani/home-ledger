@@ -6,6 +6,16 @@ import { getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth as getAdminAuth } from 'firebase-admin/auth';
 
 export const MAX_UPLOAD_BYTES = 8 * 1024 * 1024;
+export const MAX_IMAGE_DIMENSION = 10_000;
+export const MAX_IMAGE_PIXELS = 25_000_000;
+export const MAX_DECOMPRESSED_RGBA_BYTES = MAX_IMAGE_PIXELS * 4;
+export const MAX_GEMINI_IMAGE_BYTES = 6 * 1024 * 1024;
+export const MAX_BASE64_LENGTH = Math.ceil((MAX_GEMINI_IMAGE_BYTES * 4) / 3) + 16;
+const MAX_UTIF_IFD_COUNT = 32;
+const IMAGE_CONVERT_TIMEOUT_MS = 15_000;
+const GEMINI_REQUEST_TIMEOUT_MS = 25_000;
+const MAX_GEMINI_OUTPUT_CHARS = 128 * 1024;
+const MAX_EXTRACTED_LINE_ITEMS = 250;
 
 export type GeminiImageMime = 'image/jpeg' | 'image/png' | 'image/webp';
 export type SupportedImageMime =
@@ -437,26 +447,211 @@ function detectImageMimeType(buffer: Buffer): SupportedImageMime | null {
   return null;
 }
 
+class ResourceLimitError extends Error {
+  status: number;
+  code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = 'ResourceLimitError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+async function runWithTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  code: string,
+  message: string,
+  status = 504
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new ResourceLimitError(status, code, message));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+function assertValidImageDimensions(
+  width: unknown,
+  height: unknown,
+  formatLabel: string
+): void {
+  if (
+    typeof width !== 'number' ||
+    typeof height !== 'number' ||
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    width <= 0 ||
+    height <= 0
+  ) {
+    throw new ResourceLimitError(
+      415,
+      'INVALID_IMAGE_DIMENSIONS',
+      `Could not determine valid dimensions for ${formatLabel} image.`
+    );
+  }
+  if (
+    width > MAX_IMAGE_DIMENSION ||
+    height > MAX_IMAGE_DIMENSION ||
+    width * height > MAX_IMAGE_PIXELS
+  ) {
+    throw new ResourceLimitError(
+      413,
+      'IMAGE_DIMENSIONS_TOO_LARGE',
+      `Image dimensions (${width}x${height}) exceed safe processing limits (max ${MAX_IMAGE_DIMENSION}px edge or ${Math.round(
+        MAX_IMAGE_PIXELS / 1_000_000
+      )}MP).`
+    );
+  }
+}
+
+function validateTiffIfdBeforeDecode(ifd: Record<string, unknown>): {
+  width: number;
+  height: number;
+} {
+  const rawW = Array.isArray(ifd.t256) ? Number(ifd.t256[0]) : Number(ifd.width ?? 0);
+  const rawH = Array.isArray(ifd.t257) ? Number(ifd.t257[0]) : Number(ifd.height ?? 0);
+  assertValidImageDimensions(rawW, rawH, 'TIFF');
+
+  const samplesPerPixel = Array.isArray(ifd.t277) ? Number(ifd.t277[0]) : 4;
+  if (!Number.isFinite(samplesPerPixel) || samplesPerPixel <= 0 || samplesPerPixel > 8) {
+    throw new ResourceLimitError(
+      413,
+      'IMAGE_DIMENSIONS_TOO_LARGE',
+      'TIFF channel count exceeds safe decoding limits.'
+    );
+  }
+
+  if (Array.isArray(ifd.t258)) {
+    for (const bps of ifd.t258) {
+      if (typeof bps !== 'number' || bps <= 0 || bps > 32) {
+        throw new ResourceLimitError(
+          413,
+          'IMAGE_DIMENSIONS_TOO_LARGE',
+          'TIFF bit depth exceeds safe decoding limits.'
+        );
+      }
+    }
+  }
+
+  const checkByteCountTag = (tag: unknown) => {
+    if (!Array.isArray(tag)) return;
+    let total = 0;
+    for (const count of tag) {
+      if (typeof count !== 'number' || count < 0 || !Number.isFinite(count)) {
+        throw new ResourceLimitError(
+          415,
+          'INVALID_IMAGE_DIMENSIONS',
+          'Invalid TIFF strip/tile byte counts.'
+        );
+      }
+      total += count;
+      if (total > MAX_DECOMPRESSED_RGBA_BYTES) {
+        throw new ResourceLimitError(
+          413,
+          'IMAGE_DIMENSIONS_TOO_LARGE',
+          'TIFF uncompressed payload exceeds safe memory limits.'
+        );
+      }
+    }
+  };
+
+  checkByteCountTag(ifd.t279);
+  checkByteCountTag(ifd.t325);
+
+  return { width: rawW, height: rawH };
+}
+
 async function normalizeBufferForGemini(
   buffer: Buffer,
   detectedMime: SupportedImageMime
 ): Promise<{ mimeType: GeminiImageMime; buffer: Buffer }> {
+  if (buffer.length > MAX_UPLOAD_BYTES) {
+    throw new ResourceLimitError(
+      413,
+      'LIMIT_FILE_SIZE',
+      'That photo is larger than 8 MB. Please choose a smaller JPEG, PNG, WEBP, HEIC, or TIFF image.'
+    );
+  }
+
+  const sharpMod = await import('sharp');
+  const sharpFn = sharpMod.default;
+  const sharpOptions = { limitInputPixels: MAX_IMAGE_PIXELS, sequentialRead: true };
+
+  const downscaleToSafeJpeg = async (input: Buffer): Promise<Buffer> => {
+    const out = await runWithTimeout(
+      sharpFn(input, sharpOptions)
+        .rotate()
+        .resize({
+          width: 2400,
+          height: 2400,
+          fit: 'inside',
+          withoutEnlargement: true,
+        })
+        .jpeg({ quality: 82 })
+        .toBuffer(),
+      IMAGE_CONVERT_TIMEOUT_MS,
+      'IMAGE_CONVERSION_TIMEOUT',
+      'Timed out resizing receipt photo.'
+    );
+    if (out.length > MAX_GEMINI_IMAGE_BYTES) {
+      throw new ResourceLimitError(
+        413,
+        'LIMIT_FILE_SIZE',
+        'Processed receipt photo still exceeds safe upload size limits.'
+      );
+    }
+    return out;
+  };
+
   if (
     detectedMime === 'image/jpeg' ||
     detectedMime === 'image/png' ||
     detectedMime === 'image/webp'
   ) {
-    return { mimeType: detectedMime, buffer };
-  }
+    const meta = await runWithTimeout(
+      sharpFn(buffer, sharpOptions).metadata(),
+      IMAGE_CONVERT_TIMEOUT_MS,
+      'IMAGE_CONVERSION_TIMEOUT',
+      'Timed out inspecting receipt photo headers.'
+    );
+    assertValidImageDimensions(meta.width, meta.height, detectedMime);
 
-  const sharpMod = await import('sharp');
-  const sharpFn = sharpMod.default;
+    if (buffer.length <= MAX_GEMINI_IMAGE_BYTES) {
+      return { mimeType: detectedMime, buffer };
+    }
+    const jpegBuf = await downscaleToSafeJpeg(buffer);
+    return { mimeType: 'image/jpeg', buffer: jpegBuf };
+  }
 
   if (detectedMime === 'image/tiff') {
     try {
-      const jpegBuf = await sharpFn(buffer).rotate().jpeg({ quality: 84 }).toBuffer();
+      const meta = await runWithTimeout(
+        sharpFn(buffer, sharpOptions).metadata(),
+        IMAGE_CONVERT_TIMEOUT_MS,
+        'IMAGE_CONVERSION_TIMEOUT',
+        'Timed out inspecting TIFF photo headers.'
+      );
+      assertValidImageDimensions(meta.width, meta.height, 'TIFF');
+      const jpegBuf = await downscaleToSafeJpeg(buffer);
       return { mimeType: 'image/jpeg', buffer: jpegBuf };
-    } catch {
+    } catch (sharpErr) {
+      if (sharpErr instanceof ResourceLimitError) {
+        throw sharpErr;
+      }
+
       const utifMod = await import('utif');
       const UTIF = utifMod.default ?? utifMod;
       const tiffBytes = Uint8Array.from(buffer);
@@ -464,13 +659,55 @@ async function normalizeBufferForGemini(
       if (!ifds || ifds.length === 0) {
         throw new Error('Could not decode TIFF image.');
       }
+      if (ifds.length > MAX_UTIF_IFD_COUNT) {
+        throw new ResourceLimitError(
+          413,
+          'IMAGE_DIMENSIONS_TOO_LARGE',
+          'TIFF image contains too many pages/IFD directories.'
+        );
+      }
+
+      const declared = validateTiffIfdBeforeDecode(ifds[0] as unknown as Record<string, unknown>);
       UTIF.decodeImage(tiffBytes, ifds[0]);
+      assertValidImageDimensions(ifds[0].width ?? declared.width, ifds[0].height ?? declared.height, 'TIFF');
+
       const rgba = UTIF.toRGBA8(ifds[0]);
-      const jpegBuf = await sharpFn(Buffer.from(rgba), {
-        raw: { width: ifds[0].width, height: ifds[0].height, channels: 4 },
-      })
-        .jpeg({ quality: 84 })
-        .toBuffer();
+      if (!rgba || rgba.byteLength === 0 || rgba.byteLength > MAX_DECOMPRESSED_RGBA_BYTES) {
+        throw new ResourceLimitError(
+          413,
+          'IMAGE_DIMENSIONS_TOO_LARGE',
+          'Decoded TIFF raster exceeds safe memory limits.'
+        );
+      }
+
+      const jpegBuf = await runWithTimeout(
+        sharpFn(Buffer.from(rgba), {
+          limitInputPixels: MAX_IMAGE_PIXELS,
+          raw: {
+            width: ifds[0].width,
+            height: ifds[0].height,
+            channels: 4,
+          },
+        })
+          .resize({
+            width: 2400,
+            height: 2400,
+            fit: 'inside',
+            withoutEnlargement: true,
+          })
+          .jpeg({ quality: 82 })
+          .toBuffer(),
+        IMAGE_CONVERT_TIMEOUT_MS,
+        'IMAGE_CONVERSION_TIMEOUT',
+        'Timed out converting TIFF receipt photo.'
+      );
+      if (jpegBuf.length > MAX_GEMINI_IMAGE_BYTES) {
+        throw new ResourceLimitError(
+          413,
+          'LIMIT_FILE_SIZE',
+          'Converted TIFF receipt photo exceeds safe size limits.'
+        );
+      }
       return { mimeType: 'image/jpeg', buffer: jpegBuf };
     }
   }
@@ -479,14 +716,49 @@ async function normalizeBufferForGemini(
   try {
     const heicMod = await import('heic-convert');
     const heicConvertFn = heicMod.default;
-    const out = await heicConvertFn({
-      buffer,
-      format: 'JPEG',
-      quality: 0.84,
-    });
-    return { mimeType: 'image/jpeg', buffer: Buffer.from(out) };
-  } catch {
-    const jpegBuf = await sharpFn(buffer).rotate().jpeg({ quality: 84 }).toBuffer();
+    const out = await runWithTimeout(
+      heicConvertFn({
+        buffer,
+        format: 'JPEG',
+        quality: 0.84,
+      }),
+      IMAGE_CONVERT_TIMEOUT_MS,
+      'IMAGE_CONVERSION_TIMEOUT',
+      'Timed out converting HEIC/HEIF receipt photo.'
+    );
+    const outBuf = Buffer.from(out);
+    if (outBuf.length > MAX_DECOMPRESSED_RGBA_BYTES) {
+      throw new ResourceLimitError(
+        413,
+        'IMAGE_DIMENSIONS_TOO_LARGE',
+        'Converted HEIC photo exceeds safe memory limits.'
+      );
+    }
+    const meta = await runWithTimeout(
+      sharpFn(outBuf, sharpOptions).metadata(),
+      IMAGE_CONVERT_TIMEOUT_MS,
+      'IMAGE_CONVERSION_TIMEOUT',
+      'Timed out verifying converted HEIC photo dimensions.'
+    );
+    assertValidImageDimensions(meta.width, meta.height, 'HEIC/HEIF');
+
+    if (outBuf.length <= MAX_GEMINI_IMAGE_BYTES) {
+      return { mimeType: 'image/jpeg', buffer: outBuf };
+    }
+    const resizedBuf = await downscaleToSafeJpeg(outBuf);
+    return { mimeType: 'image/jpeg', buffer: resizedBuf };
+  } catch (heicErr) {
+    if (heicErr instanceof ResourceLimitError) {
+      throw heicErr;
+    }
+    const meta = await runWithTimeout(
+      sharpFn(buffer, sharpOptions).metadata(),
+      IMAGE_CONVERT_TIMEOUT_MS,
+      'IMAGE_CONVERSION_TIMEOUT',
+      'Timed out inspecting HEIC photo headers.'
+    );
+    assertValidImageDimensions(meta.width, meta.height, 'HEIC/HEIF');
+    const jpegBuf = await downscaleToSafeJpeg(buffer);
     return { mimeType: 'image/jpeg', buffer: jpegBuf };
   }
 }
@@ -588,6 +860,9 @@ function extractJsonObjectText(rawText: string): string {
 function parseAndValidateReceiptJson(
   rawText: string
 ): { ok: true; data: Record<string, unknown> } | { ok: false; reason: string } {
+  if (rawText.length > MAX_GEMINI_OUTPUT_CHARS) {
+    return { ok: false, reason: 'Model output exceeded safe size limit.' };
+  }
   const candidate = extractJsonObjectText(rawText);
   if (!candidate) {
     return { ok: false, reason: 'Model output was empty.' };
@@ -781,32 +1056,40 @@ type InteractionLike = {
 
 function extractTextFromInteraction(interaction: InteractionLike): string {
   if (typeof interaction.output_text === 'string' && interaction.output_text.trim()) {
-    return interaction.output_text.trim();
+    return interaction.output_text.trim().slice(0, MAX_GEMINI_OUTPUT_CHARS);
   }
   if (Array.isArray(interaction.steps)) {
     const preferredParts: string[] = [];
     const fallbackParts: string[] = [];
+    let accumulatedLen = 0;
 
-    for (const step of interaction.steps) {
+    for (const step of interaction.steps.slice(0, 64)) {
       if (!Array.isArray(step?.content)) continue;
       const target = step.type === 'model_output' ? preferredParts : fallbackParts;
-      for (const block of step.content) {
-        if (!block) continue;
+      for (const block of step.content.slice(0, 128)) {
+        if (!block || accumulatedLen >= MAX_GEMINI_OUTPUT_CHARS) break;
+        let part = '';
         if (typeof block.text === 'string' && block.text.trim()) {
-          target.push(block.text.trim());
+          part = block.text.trim();
         } else if (block.json && typeof block.json === 'object') {
-          target.push(JSON.stringify(block.json));
+          part = JSON.stringify(block.json);
         } else if (block.data && typeof block.data === 'object') {
-          target.push(JSON.stringify(block.data));
+          part = JSON.stringify(block.data);
+        }
+        if (part) {
+          const remaining = MAX_GEMINI_OUTPUT_CHARS - accumulatedLen;
+          const sliced = part.slice(0, remaining);
+          target.push(sliced);
+          accumulatedLen += sliced.length;
         }
       }
     }
 
     if (preferredParts.length > 0) {
-      return preferredParts.join('\n').trim();
+      return preferredParts.join('\n').trim().slice(0, MAX_GEMINI_OUTPUT_CHARS);
     }
     if (fallbackParts.length > 0) {
-      return fallbackParts.join('\n').trim();
+      return fallbackParts.join('\n').trim().slice(0, MAX_GEMINI_OUTPUT_CHARS);
     }
   }
   return '';
@@ -832,37 +1115,52 @@ async function callGeminiWithRetry(params: {
     strictSchemaRetry = false,
     retryBudget,
   } = params;
+  if (base64Data.length > MAX_BASE64_LENGTH) {
+    throw new ResourceLimitError(
+      413,
+      'LIMIT_FILE_SIZE',
+      'Encoded receipt photo exceeds safe Gemini request payload limits.'
+    );
+  }
+
   const promptText = strictSchemaRetry
     ? `Re-read this receipt photo and return ONE complete, valid JSON object matching the exact response schema. Default currency hint if not printed: ${currencyHint}. Output raw JSON only with no markdown fences, comments, or truncation.`
     : `Read this receipt image carefully. Default currency hint if not printed on the slip: ${currencyHint}. Return only the structured JSON object.`;
 
   while (true) {
     try {
-      return await ai.interactions.create({
-        model,
-        system_instruction: RECEIPT_SYSTEM_INSTRUCTION,
-        generation_config: {
-          thinking_level: highAccuracy || strictSchemaRetry ? 'low' : 'minimal',
-          max_output_tokens: 4096,
-        },
-        store: false,
-        input: [
-          {
-            type: 'image',
-            mime_type: mimeType,
-            data: base64Data,
+      return await runWithTimeout(
+        ai.interactions.create({
+          model,
+          system_instruction: RECEIPT_SYSTEM_INSTRUCTION,
+          generation_config: {
+            thinking_level: highAccuracy || strictSchemaRetry ? 'low' : 'minimal',
+            max_output_tokens: 4096,
           },
-          {
+          store: false,
+          input: [
+            {
+              type: 'image',
+              mime_type: mimeType,
+              data: base64Data,
+            },
+            {
+              type: 'text',
+              text: promptText,
+            },
+          ],
+          response_format: {
             type: 'text',
-            text: promptText,
+            mime_type: 'application/json',
+            schema: RECEIPT_RESPONSE_SCHEMA,
           },
-        ],
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: RECEIPT_RESPONSE_SCHEMA,
-        },
-      });
+        }),
+        GEMINI_REQUEST_TIMEOUT_MS,
+        'SCANNER_TIMEOUT',
+        `Receipt parser timed out on ${model} after ${Math.round(
+          GEMINI_REQUEST_TIMEOUT_MS / 1000
+        )} seconds. Tap Retry or use Enter Manually.`
+      );
     } catch (err) {
       const info = getErrorInfo(err);
       const retryable = info.status === 429 || info.status === 503 || info.status === 500;
@@ -965,6 +1263,15 @@ export async function parseReceiptBufferCore(params: {
     effectiveMime = normalized.mimeType;
     effectiveBuffer = normalized.buffer;
   } catch (convErr) {
+    if (convErr instanceof ResourceLimitError) {
+      return {
+        status: convErr.status,
+        body: {
+          error: convErr.message,
+          code: convErr.code,
+        },
+      };
+    }
     console.error('[upload] Failed to convert HEIC/TIFF image on server:', {
       originalname,
       detectedMime,
@@ -975,6 +1282,16 @@ export async function parseReceiptBufferCore(params: {
       body: {
         error: `Could not decode ${detectedMime} receipt photo on the server. Please try saving it as JPEG or PNG.`,
         code: 'IMAGE_CONVERSION_FAILED',
+      },
+    };
+  }
+
+  if (effectiveBuffer.length > MAX_GEMINI_IMAGE_BYTES) {
+    return {
+      status: 413,
+      body: {
+        error: 'Processed receipt photo exceeds safe upload size limits (6 MB max).',
+        code: 'LIMIT_FILE_SIZE',
       },
     };
   }
@@ -1003,9 +1320,21 @@ export async function parseReceiptBufferCore(params: {
   try {
     const ai = new GoogleGenAI({
       apiKey,
-      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+      httpOptions: {
+        headers: { 'User-Agent': 'aistudio-build' },
+        timeout: GEMINI_REQUEST_TIMEOUT_MS,
+      },
     });
     const base64Data = effectiveBuffer.toString('base64');
+    if (base64Data.length > MAX_BASE64_LENGTH) {
+      return {
+        status: 413,
+        body: {
+          error: 'Encoded receipt photo exceeds safe payload limits.',
+          code: 'LIMIT_FILE_SIZE',
+        },
+      };
+    }
 
     const firstInteraction = await callGeminiWithRetry({
       ai,
@@ -1076,7 +1405,9 @@ export async function parseReceiptBufferCore(params: {
         ? (parsedRaw.paymentBreakdown as Record<string, unknown>)
         : {};
 
-    const rawItems = Array.isArray(parsedRaw.lineItems) ? parsedRaw.lineItems : [];
+    const rawItems = Array.isArray(parsedRaw.lineItems)
+      ? parsedRaw.lineItems.slice(0, MAX_EXTRACTED_LINE_ITEMS)
+      : [];
     const lineItems = rawItems
       .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
       .map((item) => {
@@ -1135,6 +1466,17 @@ export async function parseReceiptBufferCore(params: {
       body: info.body,
       stack: err instanceof Error ? err.stack : undefined,
     });
+
+    if (err instanceof ResourceLimitError) {
+      return {
+        status: err.status,
+        body: {
+          error: sanitizeServerMessage(err.message),
+          code: err.code,
+          model: initialModel,
+        },
+      };
+    }
 
     const safeMsg = sanitizeServerMessage(info.message);
     const upstreamStatus = info.status;

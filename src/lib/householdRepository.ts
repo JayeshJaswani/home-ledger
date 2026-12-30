@@ -10,7 +10,9 @@ import {
   setDoc,
   Timestamp,
   updateDoc,
+  where,
   writeBatch,
+  type WriteBatch,
 } from 'firebase/firestore';
 import {
   BudgetPeriod,
@@ -154,8 +156,27 @@ export function subscribeToAccountLedger(
   onError: (err: Error) => void
 ): () => void {
   const unsubscribes: (() => void)[] = [];
+  let disposed = false;
+  let setupComplete = false;
+
+  const cleanupAllListeners = () => {
+    if (disposed) return;
+    disposed = true;
+    try {
+      for (const unsub of unsubscribes) {
+        try {
+          unsub();
+        } catch (cleanupErr) {
+          console.warn('[firestore] Error unsubscribing ledger listener:', cleanupErr);
+        }
+      }
+    } finally {
+      unsubscribes.length = 0;
+    }
+  };
 
   const handleErr = (err: unknown, op: OperationType, path: string) => {
+    if (disposed) return;
     try {
       handleFirestoreError(err, op, path);
     } catch (wrapped) {
@@ -163,132 +184,146 @@ export function subscribeToAccountLedger(
     }
   };
 
-  // 1. Receipts
-  unsubscribes.push(
-    onSnapshot(
-      query(collection(db, 'users', uid, 'receipts'), limit(250)),
-      (snap) => {
-        const list: Receipt[] = snap.docs.map((docSnap) => {
-          const d = docSnap.data();
-          const pb = d.paymentBreakdown ?? {};
-          return {
-            id: docSnap.id,
-            merchant: String(d.merchant ?? ''),
-            purchaseDate: String(d.purchaseDate ?? ''),
-            currency: 'AED',
-            paymentMethod: d.paymentMethod ?? 'unknown',
-            paymentBreakdown: {
-              cashAmount: Number(pb.cashAmount ?? 0),
-              cardAmount: Number(pb.cardAmount ?? 0),
-            },
-            subtotal: Number(d.subtotal ?? 0),
-            tax: Number(d.tax ?? 0),
-            taxInclusive: typeof d.taxInclusive === 'boolean' ? d.taxInclusive : undefined,
-            total: Number(d.total ?? 0),
-            notes: String(d.notes ?? ''),
-            imageUrl: typeof d.imageUrl === 'string' && d.imageUrl.startsWith('https://') ? d.imageUrl : undefined,
-            imagePath: typeof d.imagePath === 'string' && d.imagePath.length > 0 ? d.imagePath : undefined,
-            createdByUid: d.createdByUid ? String(d.createdByUid) : undefined,
-            updatedByUid: d.updatedByUid ? String(d.updatedByUid) : undefined,
-            createdAt: timestampToIso(d.createdAt),
-            updatedAt: timestampToIso(d.updatedAt),
-          };
-        });
-        onUpdate({ receipts: list });
-      },
-      (err) => handleErr(err, OperationType.LIST, `users/${uid}/receipts`)
-    )
-  );
+  try {
+    // 1. Receipts
+    unsubscribes.push(
+      onSnapshot(
+        query(collection(db, 'users', uid, 'receipts'), limit(250)),
+        (snap) => {
+          if (disposed) return;
+          const list: Receipt[] = snap.docs.map((docSnap) => {
+            const d = docSnap.data();
+            const pb = d.paymentBreakdown ?? {};
+            return {
+              id: docSnap.id,
+              merchant: String(d.merchant ?? ''),
+              purchaseDate: String(d.purchaseDate ?? ''),
+              currency: 'AED',
+              paymentMethod: d.paymentMethod ?? 'unknown',
+              paymentBreakdown: {
+                cashAmount: Number(pb.cashAmount ?? 0),
+                cardAmount: Number(pb.cardAmount ?? 0),
+              },
+              subtotal: Number(d.subtotal ?? 0),
+              tax: Number(d.tax ?? 0),
+              taxInclusive: typeof d.taxInclusive === 'boolean' ? d.taxInclusive : undefined,
+              total: Number(d.total ?? 0),
+              notes: String(d.notes ?? ''),
+              imageUrl:
+                typeof d.imageUrl === 'string' && d.imageUrl.startsWith('https://')
+                  ? d.imageUrl
+                  : undefined,
+              imagePath:
+                typeof d.imagePath === 'string' && d.imagePath.length > 0
+                  ? d.imagePath
+                  : undefined,
+              createdByUid: d.createdByUid ? String(d.createdByUid) : undefined,
+              updatedByUid: d.updatedByUid ? String(d.updatedByUid) : undefined,
+              createdAt: timestampToIso(d.createdAt),
+              updatedAt: timestampToIso(d.updatedAt),
+            };
+          });
+          onUpdate({ receipts: list });
+        },
+        (err) => handleErr(err, OperationType.LIST, `users/${uid}/receipts`)
+      )
+    );
 
-  // 2. Line Items
-  unsubscribes.push(
-    onSnapshot(
-      query(collection(db, 'users', uid, 'lineItems'), limit(1000)),
-      (snap) => {
-        const list: LineItem[] = snap.docs.map((docSnap) => {
-          const d = docSnap.data();
-          return {
-            id: docSnap.id,
-            receiptId: String(d.receiptId ?? ''),
-            rawName: String(d.rawName ?? ''),
-            cleanName: String(d.cleanName ?? ''),
-            quantity: Number(d.quantity ?? 1),
-            unitPrice: Number(d.unitPrice ?? 0),
-            lineTotal: Number(d.lineTotal ?? 0),
-            category: d.category as CategoryName,
-            subType: d.subType as SubTypeName,
-            createdByUid: d.createdByUid ? String(d.createdByUid) : undefined,
-            updatedByUid: d.updatedByUid ? String(d.updatedByUid) : undefined,
-            createdAt: timestampToIso(d.createdAt),
-            updatedAt: timestampToIso(d.updatedAt),
-          };
-        });
-        onUpdate({ lineItems: list });
-      },
-      (err) => handleErr(err, OperationType.LIST, `users/${uid}/lineItems`)
-    )
-  );
+    // 2. Line Items
+    unsubscribes.push(
+      onSnapshot(
+        query(collection(db, 'users', uid, 'lineItems'), limit(1000)),
+        (snap) => {
+          if (disposed) return;
+          const list: LineItem[] = snap.docs.map((docSnap) => {
+            const d = docSnap.data();
+            return {
+              id: docSnap.id,
+              receiptId: String(d.receiptId ?? ''),
+              rawName: String(d.rawName ?? ''),
+              cleanName: String(d.cleanName ?? ''),
+              quantity: Number(d.quantity ?? 1),
+              unitPrice: Number(d.unitPrice ?? 0),
+              lineTotal: Number(d.lineTotal ?? 0),
+              category: d.category as CategoryName,
+              subType: d.subType as SubTypeName,
+              createdByUid: d.createdByUid ? String(d.createdByUid) : undefined,
+              updatedByUid: d.updatedByUid ? String(d.updatedByUid) : undefined,
+              createdAt: timestampToIso(d.createdAt),
+              updatedAt: timestampToIso(d.updatedAt),
+            };
+          });
+          onUpdate({ lineItems: list });
+        },
+        (err) => handleErr(err, OperationType.LIST, `users/${uid}/lineItems`)
+      )
+    );
 
-  // 3. Budget Periods
-  unsubscribes.push(
-    onSnapshot(
-      query(collection(db, 'users', uid, 'budgetPeriods'), limit(100)),
-      (snap) => {
-        const list: BudgetPeriod[] = snap.docs.map((docSnap) => {
-          const d = docSnap.data();
-          return {
-            id: docSnap.id,
-            periodType: d.periodType,
-            periodKey: String(d.periodKey ?? ''),
-            budgetAmount: Number(d.budgetAmount ?? 0),
-            rolloverEnabled: Boolean(d.rolloverEnabled),
-            rolloverMode: d.rolloverMode ?? 'full',
-            rolloverCapAmount: Number(d.rolloverCapAmount ?? 0),
-            deficitRolloverEnabled: Boolean(d.deficitRolloverEnabled),
-            carriedInAmount: Number(d.carriedInAmount ?? 0),
-            carriedOutAmount: Number(d.carriedOutAmount ?? 0),
-            createdByUid: d.createdByUid ? String(d.createdByUid) : undefined,
-            updatedByUid: d.updatedByUid ? String(d.updatedByUid) : undefined,
-            createdAt: timestampToIso(d.createdAt),
-            updatedAt: timestampToIso(d.updatedAt),
-          };
-        });
-        onUpdate({ budgetPeriods: list });
-      },
-      (err) => handleErr(err, OperationType.LIST, `users/${uid}/budgetPeriods`)
-    )
-  );
+    // 3. Budget Periods
+    unsubscribes.push(
+      onSnapshot(
+        query(collection(db, 'users', uid, 'budgetPeriods'), limit(100)),
+        (snap) => {
+          if (disposed) return;
+          const list: BudgetPeriod[] = snap.docs.map((docSnap) => {
+            const d = docSnap.data();
+            return {
+              id: docSnap.id,
+              periodType: d.periodType,
+              periodKey: String(d.periodKey ?? ''),
+              budgetAmount: Number(d.budgetAmount ?? 0),
+              rolloverEnabled: Boolean(d.rolloverEnabled),
+              rolloverMode: d.rolloverMode ?? 'full',
+              rolloverCapAmount: Number(d.rolloverCapAmount ?? 0),
+              deficitRolloverEnabled: Boolean(d.deficitRolloverEnabled),
+              carriedInAmount: Number(d.carriedInAmount ?? 0),
+              carriedOutAmount: Number(d.carriedOutAmount ?? 0),
+              createdByUid: d.createdByUid ? String(d.createdByUid) : undefined,
+              updatedByUid: d.updatedByUid ? String(d.updatedByUid) : undefined,
+              createdAt: timestampToIso(d.createdAt),
+              updatedAt: timestampToIso(d.updatedAt),
+            };
+          });
+          onUpdate({ budgetPeriods: list });
+        },
+        (err) => handleErr(err, OperationType.LIST, `users/${uid}/budgetPeriods`)
+      )
+    );
 
-  // 4. Item Aliases
-  unsubscribes.push(
-    onSnapshot(
-      query(collection(db, 'users', uid, 'itemAliases'), limit(350)),
-      (snap) => {
-        const list: ItemAlias[] = snap.docs.map((docSnap) => {
-          const d = docSnap.data();
-          return {
-            id: docSnap.id,
-            normalizedName: String(d.normalizedName ?? ''),
-            displayName: String(d.displayName ?? ''),
-            category: d.category as CategoryName,
-            subType: d.subType as SubTypeName,
-            createdByUid: d.createdByUid ? String(d.createdByUid) : undefined,
-            updatedByUid: d.updatedByUid ? String(d.updatedByUid) : undefined,
-            createdAt: timestampToIso(d.createdAt),
-            updatedAt: timestampToIso(d.updatedAt),
-          };
-        });
-        onUpdate({ itemAliases: list });
-      },
-      (err) => handleErr(err, OperationType.LIST, `users/${uid}/itemAliases`)
-    )
-  );
+    // 4. Item Aliases
+    unsubscribes.push(
+      onSnapshot(
+        query(collection(db, 'users', uid, 'itemAliases'), limit(350)),
+        (snap) => {
+          if (disposed) return;
+          const list: ItemAlias[] = snap.docs.map((docSnap) => {
+            const d = docSnap.data();
+            return {
+              id: docSnap.id,
+              normalizedName: String(d.normalizedName ?? ''),
+              displayName: String(d.displayName ?? ''),
+              category: d.category as CategoryName,
+              subType: d.subType as SubTypeName,
+              createdByUid: d.createdByUid ? String(d.createdByUid) : undefined,
+              updatedByUid: d.updatedByUid ? String(d.updatedByUid) : undefined,
+              createdAt: timestampToIso(d.createdAt),
+              updatedAt: timestampToIso(d.updatedAt),
+            };
+          });
+          onUpdate({ itemAliases: list });
+        },
+        (err) => handleErr(err, OperationType.LIST, `users/${uid}/itemAliases`)
+      )
+    );
 
-  return () => {
-    for (const unsub of unsubscribes) {
-      unsub();
+    setupComplete = true;
+  } finally {
+    if (!setupComplete) {
+      cleanupAllListeners();
     }
-  };
+  }
+
+  return cleanupAllListeners;
 }
 
 export async function saveReceiptWithItems(params: {
@@ -441,23 +476,70 @@ export async function saveReceiptWithItems(params: {
     await batch.commit();
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `users/${uid}/receipts/${receipt.id}`);
+  } finally {
+    aliasMap.clear();
+    aliasByIdMap.clear();
+    queuedAliases.clear();
   }
 }
+
+const MAX_DELETE_BATCH_OPS = 450;
 
 export async function deleteReceiptWithItems(
   uid: string,
   receiptId: string,
   itemIds: string[]
 ): Promise<void> {
-  const batch = writeBatch(db);
-  batch.delete(doc(db, 'users', uid, 'receipts', receiptId));
-  for (const itemId of itemIds) {
-    batch.delete(doc(db, 'users', uid, 'lineItems', itemId));
-  }
+  const itemIdsToDelete = new Set<string>(
+    itemIds.filter((id) => typeof id === 'string' && id.trim().length > 0)
+  );
+  const pendingBatches: WriteBatch[] = [];
+
   try {
-    await batch.commit();
+    try {
+      const linkedSnap = await getDocs(
+        query(
+          collection(db, 'users', uid, 'lineItems'),
+          where('receiptId', '==', receiptId),
+          limit(500)
+        )
+      );
+      for (const linkedDoc of linkedSnap.docs) {
+        itemIdsToDelete.add(linkedDoc.id);
+      }
+    } catch {
+      // Fall back to caller-provided itemIds if linked query fails
+    }
+
+    const orderedItemIds = Array.from(itemIdsToDelete);
+    let currentBatch = writeBatch(db);
+    let currentOps = 0;
+
+    for (const itemId of orderedItemIds) {
+      if (currentOps >= MAX_DELETE_BATCH_OPS) {
+        pendingBatches.push(currentBatch);
+        currentBatch = writeBatch(db);
+        currentOps = 0;
+      }
+      currentBatch.delete(doc(db, 'users', uid, 'lineItems', itemId));
+      currentOps += 1;
+    }
+
+    if (currentOps >= MAX_DELETE_BATCH_OPS) {
+      pendingBatches.push(currentBatch);
+      currentBatch = writeBatch(db);
+    }
+    currentBatch.delete(doc(db, 'users', uid, 'receipts', receiptId));
+    pendingBatches.push(currentBatch);
+
+    for (const batch of pendingBatches) {
+      await batch.commit();
+    }
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `users/${uid}/receipts/${receiptId}`);
+  } finally {
+    itemIdsToDelete.clear();
+    pendingBatches.length = 0;
   }
 }
 
