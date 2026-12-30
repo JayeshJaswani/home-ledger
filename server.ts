@@ -2,6 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import http from 'http';
+import { isIP } from 'net';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import multer from 'multer';
@@ -55,18 +56,33 @@ async function requireFirebaseAuth(
   next();
 }
 
+function getValidatedClientIpKey(req: Request): string {
+  const candidates = [req.ip, req.socket.remoteAddress];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string') {
+      const normalized = candidate.trim().replace(/^::ffff:/i, '');
+      if (isIP(normalized) !== 0) {
+        return normalized;
+      }
+    }
+  }
+  return 'unknown-client';
+}
+
 async function startServer() {
   const app = express();
   const httpServer = http.createServer(app);
   httpServer.headersTimeout = 20_000;
   httpServer.requestTimeout = 60_000;
-  app.set('trust proxy', 1);
+  // Trust only local/private reverse-proxy hops (never arbitrary external X-Forwarded-For headers)
+  app.set('trust proxy', 'loopback, linklocal, uniquelocal');
 
   const apiRateLimiter = rateLimit({
     windowMs: 60_000,
     limit: 120,
     standardHeaders: 'draft-7',
     legacyHeaders: false,
+    keyGenerator: getValidatedClientIpKey,
     handler: (_req: Request, res: Response) => {
       res.status(429).json({
         error: 'Too many requests. Please wait a moment and try again.',
@@ -80,9 +96,27 @@ async function startServer() {
     limit: 30,
     standardHeaders: 'draft-7',
     legacyHeaders: false,
+    keyGenerator: getValidatedClientIpKey,
     handler: (_req: Request, res: Response) => {
       res.status(429).json({
         error: 'Too many receipt scan requests. Please wait a minute and try again.',
+        code: 'RATE_LIMITED',
+      });
+    },
+  });
+
+  const receiptParseUserRateLimiter = rateLimit({
+    windowMs: 60_000,
+    limit: 25,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    keyGenerator: (req: Request, res: Response) =>
+      typeof res.locals.firebaseUid === 'string' && res.locals.firebaseUid.length > 0
+        ? `uid:${res.locals.firebaseUid}`
+        : getValidatedClientIpKey(req),
+    handler: (_req: Request, res: Response) => {
+      res.status(429).json({
+        error: 'Too many receipt scan requests for this account. Please wait a minute and try again.',
         code: 'RATE_LIMITED',
       });
     },
@@ -93,6 +127,7 @@ async function startServer() {
     limit: 240,
     standardHeaders: 'draft-7',
     legacyHeaders: false,
+    keyGenerator: getValidatedClientIpKey,
   });
 
   app.use('/api', apiRateLimiter, (_req: Request, res: Response, next: NextFunction) => {
@@ -160,6 +195,7 @@ async function startServer() {
     '/api/receipts/parse',
     receiptParseRateLimiter,
     requireFirebaseAuth,
+    receiptParseUserRateLimiter,
     (req: Request, res: Response, next: NextFunction) => {
       upload.single('image')(req, res, (err: unknown) => {
         if (err instanceof multer.MulterError) {
@@ -214,7 +250,10 @@ async function startServer() {
         typeof req.body?.currency === 'string' ? req.body.currency : 'AED';
 
       try {
+        const callerUid =
+          typeof res.locals.firebaseUid === 'string' ? res.locals.firebaseUid : '';
         const result = await parseReceiptBufferCore({
+          callerUid,
           buffer: file.buffer,
           mimetype: file.mimetype,
           originalname: file.originalname,

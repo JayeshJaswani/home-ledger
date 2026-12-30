@@ -466,17 +466,14 @@ export function buildExportDataset(params: {
 
 // --- CSV Generator ---
 const CSV_FORMULA_PREFIX_RE = /^[=+\-@\t\r]/;
-
-function sanitizeCsvFormulaCell(raw: string): string {
-  if (CSV_FORMULA_PREFIX_RE.test(raw)) {
-    return `'${raw}`;
-  }
-  return raw;
-}
+const CSV_LEADING_WS_FORMULA_RE = /^[\s\u00A0\u200B-\u200D\uFEFF]+[=+\-@]/;
 
 function escapeCsvCell(value: string | number): string {
   const raw = String(value ?? '');
-  const str = sanitizeCsvFormulaCell(raw);
+  const str =
+    CSV_FORMULA_PREFIX_RE.test(raw) || CSV_LEADING_WS_FORMULA_RE.test(raw)
+      ? `'${raw}`
+      : raw;
   if (/[",\r\n]/.test(str)) {
     return `"${str.replace(/"/g, '""')}"`;
   }

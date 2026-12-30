@@ -1,3 +1,4 @@
+import { isIP } from 'net';
 import {
   MAX_UPLOAD_BYTES,
   parseReceiptBufferCore,
@@ -8,14 +9,17 @@ import {
 const MAX_MULTIPART_REQUEST_BYTES = MAX_UPLOAD_BYTES + 256 * 1024;
 const MAX_AUTH_HEADER_LENGTH = 16 * 1024;
 const MAX_CONTENT_TYPE_LENGTH = 512;
+const MAX_MULTIPART_FIELDS = 16;
+const MAX_TEXT_FIELD_LENGTH = 1024;
 const AUTH_TIMEOUT_MS = 10_000;
 const FORM_READ_TIMEOUT_MS = 15_000;
 const PARSE_EXECUTION_TIMEOUT_MS = 25_000;
 
 const RATE_LIMIT_WINDOW_MS = 60_000;
+const GLOBAL_RATE_LIMIT_MAX = 120;
 const IP_RATE_LIMIT_MAX = 30;
 const USER_RATE_LIMIT_MAX = 25;
-const MAX_RATE_LIMIT_KEYS = 2000;
+const MAX_RATE_LIMIT_KEYS = 500;
 
 const JSON_HEADERS: Record<string, string> = {
   'Content-Type': 'application/json; charset=utf-8',
@@ -29,6 +33,27 @@ interface RateLimitBucket {
 
 const ipRateBuckets = new Map<string, RateLimitBucket>();
 const userRateBuckets = new Map<string, RateLimitBucket>();
+let globalRateBucket: RateLimitBucket = {
+  count: 0,
+  resetAt: Date.now() + RATE_LIMIT_WINDOW_MS,
+};
+
+function checkGlobalRateLimit(
+  now: number
+): { allowed: true } | { allowed: false; retryAfterSec: number } {
+  if (globalRateBucket.resetAt <= now) {
+    globalRateBucket = { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS };
+    return { allowed: true };
+  }
+  if (globalRateBucket.count >= GLOBAL_RATE_LIMIT_MAX) {
+    return {
+      allowed: false,
+      retryAfterSec: Math.max(1, Math.ceil((globalRateBucket.resetAt - now) / 1000)),
+    };
+  }
+  globalRateBucket.count += 1;
+  return { allowed: true };
+}
 
 function checkSlidingWindowLimit(
   store: Map<string, RateLimitBucket>,
@@ -36,18 +61,15 @@ function checkSlidingWindowLimit(
   limit: number,
   now: number
 ): { allowed: true } | { allowed: false; retryAfterSec: number } {
-  // Evict expired entries and cap map growth to prevent unbounded memory allocation
-  if (store.size >= MAX_RATE_LIMIT_KEYS) {
-    for (const [entryKey, bucket] of store.entries()) {
-      if (bucket.resetAt <= now) {
-        store.delete(entryKey);
-      }
+  for (const [entryKey, bucket] of store.entries()) {
+    if (bucket.resetAt <= now) {
+      store.delete(entryKey);
     }
-    while (store.size >= MAX_RATE_LIMIT_KEYS) {
-      const oldestKey = store.keys().next().value;
-      if (oldestKey === undefined) break;
-      store.delete(oldestKey);
-    }
+  }
+  while (store.size >= MAX_RATE_LIMIT_KEYS) {
+    const oldestKey = store.keys().next().value;
+    if (oldestKey === undefined) break;
+    store.delete(oldestKey);
   }
 
   const existing = store.get(key);
@@ -65,14 +87,26 @@ function checkSlidingWindowLimit(
   return { allowed: true };
 }
 
-function getClientIp(req: Request): string {
-  const nfIp = req.headers.get('x-nf-client-connection-ip')?.trim();
-  if (nfIp) return nfIp.slice(0, 64);
+function normalizeValidatedIp(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.trim().replace(/^::ffff:/i, '');
+  if (!cleaned || cleaned.length > 64) return null;
+  return isIP(cleaned) !== 0 ? cleaned : null;
+}
+
+function getClientIp(req: Request, contextIp?: string): string {
+  const fromContext = normalizeValidatedIp(contextIp);
+  if (fromContext) return fromContext;
+
+  const fromNetlifyHeader = normalizeValidatedIp(req.headers.get('x-nf-client-connection-ip'));
+  if (fromNetlifyHeader) return fromNetlifyHeader;
 
   const forwarded = req.headers.get('x-forwarded-for');
   if (forwarded) {
-    const first = forwarded.split(',')[0]?.trim();
-    if (first) return first.slice(0, 64);
+    const hops = forwarded.split(',');
+    const lastHop = hops[hops.length - 1];
+    const validated = normalizeValidatedIp(lastHop);
+    if (validated) return validated;
   }
 
   return 'unknown-ip';
@@ -191,7 +225,10 @@ async function readBoundedRequestBytes(
   }
 }
 
-export default async function handler(req: Request): Promise<Response> {
+export default async function handler(
+  req: Request,
+  context?: { ip?: string }
+): Promise<Response> {
   if (req.method === 'OPTIONS') {
     return new Response(null, { status: 204, headers: JSON_HEADERS });
   }
@@ -205,7 +242,19 @@ export default async function handler(req: Request): Promise<Response> {
 
   try {
     const now = Date.now();
-    const clientIp = getClientIp(req);
+    const globalLimit = checkGlobalRateLimit(now);
+    if (globalLimit.allowed === false) {
+      return jsonResponse(
+        429,
+        {
+          error: 'Receipt scanner is temporarily busy. Please wait a moment and try again.',
+          code: 'RATE_LIMITED',
+        },
+        { 'Retry-After': String(globalLimit.retryAfterSec) }
+      );
+    }
+
+    const clientIp = getClientIp(req, context?.ip);
     const ipLimit = checkSlidingWindowLimit(ipRateBuckets, clientIp, IP_RATE_LIMIT_MAX, now);
     if (ipLimit.allowed === false) {
       return jsonResponse(
@@ -311,6 +360,22 @@ export default async function handler(req: Request): Promise<Response> {
       });
     }
 
+    const entries = Array.from(formData.entries());
+    if (entries.length > MAX_MULTIPART_FIELDS) {
+      return jsonResponse(400, {
+        error: 'Too many form fields in receipt upload request.',
+        code: 'MULTIPART_PARSE_ERROR',
+      });
+    }
+    for (const [key, val] of entries) {
+      if (key.length > 64 || (typeof val === 'string' && val.length > MAX_TEXT_FIELD_LENGTH)) {
+        return jsonResponse(400, {
+          error: 'Form field exceeds allowed length.',
+          code: 'MULTIPART_PARSE_ERROR',
+        });
+      }
+    }
+
     const imageEntry = formData.get('image');
     if (!imageEntry || typeof imageEntry === 'string') {
       return jsonResponse(400, {
@@ -335,6 +400,7 @@ export default async function handler(req: Request): Promise<Response> {
 
     const result = await runWithTimeout(
       parseReceiptBufferCore({
+        callerUid: authResult.uid,
         buffer: rawBuffer,
         mimetype: imageEntry.type,
         originalname:

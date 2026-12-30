@@ -65,11 +65,13 @@ export async function ensureAccountLedger(
   }
 }
 
+const MAX_CLEAR_BATCHES_PER_COLLECTION = 50;
+
 export async function clearAllLedgerData(uid: string): Promise<void> {
   const subcols = ['receipts', 'lineItems', 'budgetPeriods', 'itemAliases'] as const;
   for (const colName of subcols) {
     const colPath = `users/${uid}/${colName}`;
-    while (true) {
+    for (let batchPass = 0; batchPass < MAX_CLEAR_BATCHES_PER_COLLECTION; batchPass += 1) {
       let snap;
       try {
         snap = await getDocs(query(collection(db, 'users', uid, colName), limit(400)));
@@ -79,14 +81,16 @@ export async function clearAllLedgerData(uid: string): Promise<void> {
 
       if (!snap || snap.empty) break;
 
-      const delBatch = writeBatch(db);
-      for (const d of snap.docs) {
-        delBatch.delete(d.ref);
-      }
+      let delBatch: WriteBatch | null = writeBatch(db);
       try {
+        for (const d of snap.docs) {
+          delBatch.delete(d.ref);
+        }
         await delBatch.commit();
       } catch (err) {
         handleFirestoreError(err, OperationType.DELETE, colPath);
+      } finally {
+        delBatch = null;
       }
 
       if (snap.docs.length < 400) break;
@@ -345,110 +349,92 @@ export async function saveReceiptWithItems(params: {
     existingAliases,
   } = params;
 
-  const batch = writeBatch(db);
+  let batch: WriteBatch | null = writeBatch(db);
   const receiptRef = doc(db, 'users', uid, 'receipts', receipt.id);
-
-  const imageFields: Record<string, string> = {};
-  if (
-    typeof receipt.imageUrl === 'string' &&
-    receipt.imageUrl.startsWith('https://') &&
-    receipt.imageUrl.length >= 8
-  ) {
-    imageFields.imageUrl = receipt.imageUrl.slice(0, 2048);
-  }
-  if (typeof receipt.imagePath === 'string' && receipt.imagePath.trim().length > 0) {
-    imageFields.imagePath = receipt.imagePath.trim().slice(0, 300);
-  }
-
-  if (isNewReceipt) {
-    batch.set(receiptRef, {
-      merchant: receipt.merchant.slice(0, 120),
-      purchaseDate: receipt.purchaseDate.slice(0, 40),
-      currency: 'AED',
-      paymentMethod: receipt.paymentMethod,
-      paymentBreakdown: {
-        cashAmount: roundCurrency(receipt.paymentBreakdown.cashAmount),
-        cardAmount: roundCurrency(receipt.paymentBreakdown.cardAmount),
-      },
-      subtotal: roundCurrency(receipt.subtotal),
-      tax: roundCurrency(receipt.tax),
-      taxInclusive: typeof receipt.taxInclusive === 'boolean' ? receipt.taxInclusive : true,
-      total: roundCurrency(receipt.total),
-      notes: receipt.notes.slice(0, 300),
-      ...imageFields,
-      createdByUid: uid,
-      updatedByUid: uid,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-  } else {
-    batch.update(receiptRef, {
-      merchant: receipt.merchant.slice(0, 120),
-      purchaseDate: receipt.purchaseDate.slice(0, 40),
-      paymentMethod: receipt.paymentMethod,
-      paymentBreakdown: {
-        cashAmount: roundCurrency(receipt.paymentBreakdown.cashAmount),
-        cardAmount: roundCurrency(receipt.paymentBreakdown.cardAmount),
-      },
-      subtotal: roundCurrency(receipt.subtotal),
-      tax: roundCurrency(receipt.tax),
-      taxInclusive: typeof receipt.taxInclusive === 'boolean' ? receipt.taxInclusive : true,
-      total: roundCurrency(receipt.total),
-      notes: receipt.notes.slice(0, 300),
-      ...imageFields,
-      updatedByUid: uid,
-      updatedAt: serverTimestamp(),
-    });
-  }
-
-  for (const delId of deletedItemIds) {
-    batch.delete(doc(db, 'users', uid, 'lineItems', delId));
-  }
-
   const aliasMap = new Map(existingAliases.map((a) => [a.normalizedName, a]));
   const aliasByIdMap = new Map(existingAliases.map((a) => [a.id, a]));
   const queuedAliases = new Set<string>();
+  const imageFields: Record<string, string> = {};
 
-  for (const item of items) {
-    const itemRef = doc(db, 'users', uid, 'lineItems', item.id);
-    if (existingItemIds.has(item.id)) {
-      batch.update(itemRef, {
-        rawName: item.rawName.slice(0, 120),
-        cleanName: item.cleanName.slice(0, 120),
-        quantity: item.quantity,
-        unitPrice: roundCurrency(item.unitPrice),
-        lineTotal: roundCurrency(item.lineTotal),
-        category: item.category,
-        subType: item.subType,
-        updatedByUid: uid,
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      batch.set(itemRef, {
-        receiptId: receipt.id,
-        rawName: item.rawName.slice(0, 120),
-        cleanName: item.cleanName.slice(0, 120),
-        quantity: item.quantity,
-        unitPrice: roundCurrency(item.unitPrice),
-        lineTotal: roundCurrency(item.lineTotal),
-        category: item.category,
-        subType: item.subType,
+  try {
+    if (
+      typeof receipt.imageUrl === 'string' &&
+      receipt.imageUrl.startsWith('https://') &&
+      receipt.imageUrl.length >= 8
+    ) {
+      imageFields.imageUrl = receipt.imageUrl.slice(0, 2048);
+    }
+    if (typeof receipt.imagePath === 'string' && receipt.imagePath.trim().length > 0) {
+      imageFields.imagePath = receipt.imagePath.trim().slice(0, 300);
+    }
+
+    if (isNewReceipt) {
+      batch.set(receiptRef, {
+        merchant: receipt.merchant.slice(0, 120),
+        purchaseDate: receipt.purchaseDate.slice(0, 40),
+        currency: 'AED',
+        paymentMethod: receipt.paymentMethod,
+        paymentBreakdown: {
+          cashAmount: roundCurrency(receipt.paymentBreakdown.cashAmount),
+          cardAmount: roundCurrency(receipt.paymentBreakdown.cardAmount),
+        },
+        subtotal: roundCurrency(receipt.subtotal),
+        tax: roundCurrency(receipt.tax),
+        taxInclusive: typeof receipt.taxInclusive === 'boolean' ? receipt.taxInclusive : true,
+        total: roundCurrency(receipt.total),
+        notes: receipt.notes.slice(0, 300),
+        ...imageFields,
         createdByUid: uid,
         updatedByUid: uid,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
+    } else {
+      batch.update(receiptRef, {
+        merchant: receipt.merchant.slice(0, 120),
+        purchaseDate: receipt.purchaseDate.slice(0, 40),
+        paymentMethod: receipt.paymentMethod,
+        paymentBreakdown: {
+          cashAmount: roundCurrency(receipt.paymentBreakdown.cashAmount),
+          cardAmount: roundCurrency(receipt.paymentBreakdown.cardAmount),
+        },
+        subtotal: roundCurrency(receipt.subtotal),
+        tax: roundCurrency(receipt.tax),
+        taxInclusive: typeof receipt.taxInclusive === 'boolean' ? receipt.taxInclusive : true,
+        total: roundCurrency(receipt.total),
+        notes: receipt.notes.slice(0, 300),
+        ...imageFields,
+        updatedByUid: uid,
+        updatedAt: serverTimestamp(),
+      });
     }
 
-    const norm = normalizeItemName(item.cleanName);
-    const aliasId = toAliasDocId(norm);
-    if (norm.length >= 2 && !queuedAliases.has(aliasId)) {
-      queuedAliases.add(aliasId);
-      const existingAlias = aliasMap.get(norm) ?? aliasByIdMap.get(aliasId);
-      if (!existingAlias) {
-        batch.set(doc(db, 'users', uid, 'itemAliases', aliasId), {
-          normalizedName: norm.slice(0, 120),
-          displayName: item.cleanName.trim().slice(0, 120),
+    for (const delId of deletedItemIds.slice(0, 250)) {
+      batch.delete(doc(db, 'users', uid, 'lineItems', delId));
+    }
+
+    for (const item of items.slice(0, 250)) {
+      const itemRef = doc(db, 'users', uid, 'lineItems', item.id);
+      if (existingItemIds.has(item.id)) {
+        batch.update(itemRef, {
+          rawName: item.rawName.slice(0, 120),
+          cleanName: item.cleanName.slice(0, 120),
+          quantity: item.quantity,
+          unitPrice: roundCurrency(item.unitPrice),
+          lineTotal: roundCurrency(item.lineTotal),
+          category: item.category,
+          subType: item.subType,
+          updatedByUid: uid,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.set(itemRef, {
+          receiptId: receipt.id,
+          rawName: item.rawName.slice(0, 120),
+          cleanName: item.cleanName.slice(0, 120),
+          quantity: item.quantity,
+          unitPrice: roundCurrency(item.unitPrice),
+          lineTotal: roundCurrency(item.lineTotal),
           category: item.category,
           subType: item.subType,
           createdByUid: uid,
@@ -456,30 +442,50 @@ export async function saveReceiptWithItems(params: {
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
-      } else if (
-        existingAlias.category !== item.category ||
-        existingAlias.subType !== item.subType ||
-        existingAlias.displayName !== item.cleanName.trim()
-      ) {
-        batch.update(doc(db, 'users', uid, 'itemAliases', existingAlias.id), {
-          displayName: item.cleanName.trim().slice(0, 120),
-          category: item.category,
-          subType: item.subType,
-          updatedByUid: uid,
-          updatedAt: serverTimestamp(),
-        });
+      }
+
+      const norm = normalizeItemName(item.cleanName);
+      const aliasId = toAliasDocId(norm);
+      if (norm.length >= 2 && !queuedAliases.has(aliasId)) {
+        queuedAliases.add(aliasId);
+        const existingAlias = aliasMap.get(norm) ?? aliasByIdMap.get(aliasId);
+        if (!existingAlias) {
+          batch.set(doc(db, 'users', uid, 'itemAliases', aliasId), {
+            normalizedName: norm.slice(0, 120),
+            displayName: item.cleanName.trim().slice(0, 120),
+            category: item.category,
+            subType: item.subType,
+            createdByUid: uid,
+            updatedByUid: uid,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } else if (
+          existingAlias.category !== item.category ||
+          existingAlias.subType !== item.subType ||
+          existingAlias.displayName !== item.cleanName.trim()
+        ) {
+          batch.update(doc(db, 'users', uid, 'itemAliases', existingAlias.id), {
+            displayName: item.cleanName.trim().slice(0, 120),
+            category: item.category,
+            subType: item.subType,
+            updatedByUid: uid,
+            updatedAt: serverTimestamp(),
+          });
+        }
       }
     }
-  }
 
-  try {
     await batch.commit();
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `users/${uid}/receipts/${receipt.id}`);
   } finally {
+    batch = null;
     aliasMap.clear();
     aliasByIdMap.clear();
     queuedAliases.clear();
+    delete imageFields.imageUrl;
+    delete imageFields.imagePath;
   }
 }
 

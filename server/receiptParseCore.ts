@@ -6,16 +6,22 @@ import { getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth as getAdminAuth } from 'firebase-admin/auth';
 
 export const MAX_UPLOAD_BYTES = 8 * 1024 * 1024;
-export const MAX_IMAGE_DIMENSION = 10_000;
+export const MAX_IMAGE_DIMENSION = 8_000;
 export const MAX_IMAGE_PIXELS = 25_000_000;
+export const MAX_FALLBACK_IMAGE_PIXELS = 16_000_000;
 export const MAX_DECOMPRESSED_RGBA_BYTES = MAX_IMAGE_PIXELS * 4;
 export const MAX_GEMINI_IMAGE_BYTES = 6 * 1024 * 1024;
 export const MAX_BASE64_LENGTH = Math.ceil((MAX_GEMINI_IMAGE_BYTES * 4) / 3) + 16;
 const MAX_UTIF_IFD_COUNT = 32;
+const MAX_IMAGE_PAGES = 16;
 const IMAGE_CONVERT_TIMEOUT_MS = 15_000;
 const GEMINI_REQUEST_TIMEOUT_MS = 25_000;
 const MAX_GEMINI_OUTPUT_CHARS = 128 * 1024;
 const MAX_EXTRACTED_LINE_ITEMS = 250;
+const MAX_CONCURRENT_GEMINI_CALLS = 6;
+const CORE_RATE_LIMIT_WINDOW_MS = 60_000;
+const CORE_RATE_LIMIT_MAX_PER_USER = 30;
+const CORE_RATE_LIMIT_MAX_KEYS = 500;
 
 export type GeminiImageMime = 'image/jpeg' | 'image/png' | 'image/webp';
 export type SupportedImageMime =
@@ -292,7 +298,7 @@ export async function verifyFirebaseBearerToken(
   }
 
   const token = authorizationHeader.slice('Bearer '.length).trim();
-  if (!token) {
+  if (!token || token.length > 16_384) {
     return {
       ok: false,
       status: 401,
@@ -303,20 +309,31 @@ export async function verifyFirebaseBearerToken(
 
   try {
     const decoded = await getAdminAuth(adminApp).verifyIdToken(token);
-    if (decoded.aud && decoded.aud !== firebaseProjectId) {
+    const expectedIssuer = `https://securetoken.google.com/${firebaseProjectId}`;
+    if (decoded.aud !== firebaseProjectId || decoded.iss !== expectedIssuer) {
       return {
         ok: false,
         status: 401,
-        error: `Firebase project mismatch: signed-in token belongs to "${decoded.aud}", but the server expects "${firebaseProjectId}". Refresh and sign in again.`,
+        error: `Firebase project mismatch: signed-in token belongs to "${String(
+          decoded.aud ?? 'unknown'
+        )}", but the server expects "${firebaseProjectId}". Refresh and sign in again.`,
         code: 'FIREBASE_PROJECT_MISMATCH',
       };
     }
-    if (decoded.email_verified === false) {
+    if (decoded.email_verified !== true) {
       return {
         ok: false,
         status: 403,
         error: 'Please verify your Google email address before scanning receipts.',
         code: 'EMAIL_NOT_VERIFIED',
+      };
+    }
+    if (typeof decoded.uid !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(decoded.uid)) {
+      return {
+        ok: false,
+        status: 401,
+        error: 'Invalid user identity in sign-in token. Please sign in again.',
+        code: 'INVALID_TOKEN_UID',
       };
     }
     return {
@@ -486,7 +503,8 @@ async function runWithTimeout<T>(
 function assertValidImageDimensions(
   width: unknown,
   height: unknown,
-  formatLabel: string
+  formatLabel: string,
+  maxPixels = MAX_IMAGE_PIXELS
 ): void {
   if (
     typeof width !== 'number' ||
@@ -505,28 +523,40 @@ function assertValidImageDimensions(
   if (
     width > MAX_IMAGE_DIMENSION ||
     height > MAX_IMAGE_DIMENSION ||
-    width * height > MAX_IMAGE_PIXELS
+    width * height > maxPixels
   ) {
     throw new ResourceLimitError(
       413,
       'IMAGE_DIMENSIONS_TOO_LARGE',
       `Image dimensions (${width}x${height}) exceed safe processing limits (max ${MAX_IMAGE_DIMENSION}px edge or ${Math.round(
-        MAX_IMAGE_PIXELS / 1_000_000
+        maxPixels / 1_000_000
       )}MP).`
     );
   }
 }
 
+const ALLOWED_TIFF_COMPRESSIONS = new Set([1, 5, 6, 7, 8, 32773, 32946]);
+
 function validateTiffIfdBeforeDecode(ifd: Record<string, unknown>): {
   width: number;
   height: number;
 } {
-  const rawW = Array.isArray(ifd.t256) ? Number(ifd.t256[0]) : Number(ifd.width ?? 0);
-  const rawH = Array.isArray(ifd.t257) ? Number(ifd.t257[0]) : Number(ifd.height ?? 0);
-  assertValidImageDimensions(rawW, rawH, 'TIFF');
+  const rawW = Array.isArray(ifd.t256) ? Number(ifd.t256[0]) : 0;
+  const rawH = Array.isArray(ifd.t257) ? Number(ifd.t257[0]) : 0;
+  assertValidImageDimensions(rawW, rawH, 'TIFF', MAX_FALLBACK_IMAGE_PIXELS);
+
+  if (Array.isArray(ifd.t259) && typeof ifd.t259[0] === 'number') {
+    if (!ALLOWED_TIFF_COMPRESSIONS.has(ifd.t259[0])) {
+      throw new ResourceLimitError(
+        415,
+        'UNSUPPORTED_TIFF_COMPRESSION',
+        'Unsupported TIFF compression format.'
+      );
+    }
+  }
 
   const samplesPerPixel = Array.isArray(ifd.t277) ? Number(ifd.t277[0]) : 4;
-  if (!Number.isFinite(samplesPerPixel) || samplesPerPixel <= 0 || samplesPerPixel > 8) {
+  if (!Number.isFinite(samplesPerPixel) || samplesPerPixel <= 0 || samplesPerPixel > 4) {
     throw new ResourceLimitError(
       413,
       'IMAGE_DIMENSIONS_TOO_LARGE',
@@ -534,20 +564,38 @@ function validateTiffIfdBeforeDecode(ifd: Record<string, unknown>): {
     );
   }
 
+  let maxBps = 8;
   if (Array.isArray(ifd.t258)) {
     for (const bps of ifd.t258) {
-      if (typeof bps !== 'number' || bps <= 0 || bps > 32) {
+      if (typeof bps !== 'number' || bps <= 0 || bps > 16) {
         throw new ResourceLimitError(
           413,
           'IMAGE_DIMENSIONS_TOO_LARGE',
           'TIFF bit depth exceeds safe decoding limits.'
         );
       }
+      if (bps > maxBps) maxBps = bps;
     }
+  }
+
+  const expectedRawBytes = rawW * rawH * samplesPerPixel * Math.ceil(maxBps / 8);
+  if (expectedRawBytes > MAX_FALLBACK_IMAGE_PIXELS * 4) {
+    throw new ResourceLimitError(
+      413,
+      'IMAGE_DIMENSIONS_TOO_LARGE',
+      'TIFF uncompressed raster exceeds safe memory limits.'
+    );
   }
 
   const checkByteCountTag = (tag: unknown) => {
     if (!Array.isArray(tag)) return;
+    if (tag.length > 4096) {
+      throw new ResourceLimitError(
+        413,
+        'IMAGE_DIMENSIONS_TOO_LARGE',
+        'TIFF strip/tile table exceeds safe entry limits.'
+      );
+    }
     let total = 0;
     for (const count of tag) {
       if (typeof count !== 'number' || count < 0 || !Number.isFinite(count)) {
@@ -558,7 +606,7 @@ function validateTiffIfdBeforeDecode(ifd: Record<string, unknown>): {
         );
       }
       total += count;
-      if (total > MAX_DECOMPRESSED_RGBA_BYTES) {
+      if (total > MAX_FALLBACK_IMAGE_PIXELS * 4) {
         throw new ResourceLimitError(
           413,
           'IMAGE_DIMENSIONS_TOO_LARGE',
@@ -572,6 +620,51 @@ function validateTiffIfdBeforeDecode(ifd: Record<string, unknown>): {
   checkByteCountTag(ifd.t325);
 
   return { width: rawW, height: rawH };
+}
+
+function validateHeicDimensionsBeforeDecode(buffer: Buffer): void {
+  let visitedBoxes = 0;
+  const maxBoxes = 512;
+
+  const scanContainer = (start: number, end: number, depth: number) => {
+    if (depth > 10) return;
+    let offset = start;
+    while (offset + 8 <= end && visitedBoxes < maxBoxes) {
+      visitedBoxes += 1;
+      const rawSize = buffer.readUInt32BE(offset);
+      const boxType = buffer.subarray(offset + 4, offset + 8).toString('latin1');
+
+      let headerSize = 8;
+      let boxSize = rawSize;
+      if (rawSize === 1) {
+        if (offset + 16 > end) break;
+        const high = buffer.readUInt32BE(offset + 8);
+        const low = buffer.readUInt32BE(offset + 12);
+        boxSize = high * 0x100000000 + low;
+        headerSize = 16;
+      } else if (rawSize === 0) {
+        boxSize = end - offset;
+      }
+
+      if (!Number.isFinite(boxSize) || boxSize < headerSize) break;
+      const boxEnd = Math.min(end, offset + boxSize);
+
+      if (boxType === 'ispe' && boxEnd - offset >= headerSize + 12) {
+        const width = buffer.readUInt32BE(offset + headerSize + 4);
+        const height = buffer.readUInt32BE(offset + headerSize + 8);
+        assertValidImageDimensions(width, height, 'HEIC/HEIF', MAX_FALLBACK_IMAGE_PIXELS);
+      } else if (boxType === 'meta' && boxEnd - offset > headerSize + 4) {
+        scanContainer(offset + headerSize + 4, boxEnd, depth + 1);
+      } else if (boxType === 'iprp' || boxType === 'ipco') {
+        scanContainer(offset + headerSize, boxEnd, depth + 1);
+      }
+
+      if (boxEnd <= offset) break;
+      offset = boxEnd;
+    }
+  };
+
+  scanContainer(0, buffer.length, 0);
 }
 
 async function normalizeBufferForGemini(
@@ -627,6 +720,13 @@ async function normalizeBufferForGemini(
       'IMAGE_CONVERSION_TIMEOUT',
       'Timed out inspecting receipt photo headers.'
     );
+    if (typeof meta.pages === 'number' && meta.pages > MAX_IMAGE_PAGES) {
+      throw new ResourceLimitError(
+        413,
+        'IMAGE_DIMENSIONS_TOO_LARGE',
+        'Image contains too many animated frames or pages.'
+      );
+    }
     assertValidImageDimensions(meta.width, meta.height, detectedMime);
 
     if (buffer.length <= MAX_GEMINI_IMAGE_BYTES) {
@@ -644,6 +744,13 @@ async function normalizeBufferForGemini(
         'IMAGE_CONVERSION_TIMEOUT',
         'Timed out inspecting TIFF photo headers.'
       );
+      if (typeof meta.pages === 'number' && meta.pages > MAX_UTIF_IFD_COUNT) {
+        throw new ResourceLimitError(
+          413,
+          'IMAGE_DIMENSIONS_TOO_LARGE',
+          'TIFF image contains too many pages.'
+        );
+      }
       assertValidImageDimensions(meta.width, meta.height, 'TIFF');
       const jpegBuf = await downscaleToSafeJpeg(buffer);
       return { mimeType: 'image/jpeg', buffer: jpegBuf };
@@ -667,12 +774,24 @@ async function normalizeBufferForGemini(
         );
       }
 
-      const declared = validateTiffIfdBeforeDecode(ifds[0] as unknown as Record<string, unknown>);
-      UTIF.decodeImage(tiffBytes, ifds[0]);
-      assertValidImageDimensions(ifds[0].width ?? declared.width, ifds[0].height ?? declared.height, 'TIFF');
+      const primaryIfd = ifds[0];
+      const declared = validateTiffIfdBeforeDecode(
+        primaryIfd as unknown as Record<string, unknown>
+      );
+      UTIF.decodeImage(tiffBytes, primaryIfd);
+      assertValidImageDimensions(
+        primaryIfd.width ?? declared.width,
+        primaryIfd.height ?? declared.height,
+        'TIFF',
+        MAX_FALLBACK_IMAGE_PIXELS
+      );
 
-      const rgba = UTIF.toRGBA8(ifds[0]);
-      if (!rgba || rgba.byteLength === 0 || rgba.byteLength > MAX_DECOMPRESSED_RGBA_BYTES) {
+      const rgba = UTIF.toRGBA8(primaryIfd);
+      if (
+        !rgba ||
+        rgba.byteLength === 0 ||
+        rgba.byteLength > MAX_FALLBACK_IMAGE_PIXELS * 4
+      ) {
         throw new ResourceLimitError(
           413,
           'IMAGE_DIMENSIONS_TOO_LARGE',
@@ -682,10 +801,10 @@ async function normalizeBufferForGemini(
 
       const jpegBuf = await runWithTimeout(
         sharpFn(Buffer.from(rgba), {
-          limitInputPixels: MAX_IMAGE_PIXELS,
+          limitInputPixels: MAX_FALLBACK_IMAGE_PIXELS,
           raw: {
-            width: ifds[0].width,
-            height: ifds[0].height,
+            width: primaryIfd.width,
+            height: primaryIfd.height,
             channels: 4,
           },
         })
@@ -712,7 +831,9 @@ async function normalizeBufferForGemini(
     }
   }
 
-  // HEIC / HEIF
+  // HEIC / HEIF: inspect ISOBMFF spatial extents before invoking decoder
+  validateHeicDimensionsBeforeDecode(buffer);
+
   try {
     const heicMod = await import('heic-convert');
     const heicConvertFn = heicMod.default;
@@ -740,7 +861,7 @@ async function normalizeBufferForGemini(
       'IMAGE_CONVERSION_TIMEOUT',
       'Timed out verifying converted HEIC photo dimensions.'
     );
-    assertValidImageDimensions(meta.width, meta.height, 'HEIC/HEIF');
+    assertValidImageDimensions(meta.width, meta.height, 'HEIC/HEIF', MAX_FALLBACK_IMAGE_PIXELS);
 
     if (outBuf.length <= MAX_GEMINI_IMAGE_BYTES) {
       return { mimeType: 'image/jpeg', buffer: outBuf };
@@ -757,7 +878,7 @@ async function normalizeBufferForGemini(
       'IMAGE_CONVERSION_TIMEOUT',
       'Timed out inspecting HEIC photo headers.'
     );
-    assertValidImageDimensions(meta.width, meta.height, 'HEIC/HEIF');
+    assertValidImageDimensions(meta.width, meta.height, 'HEIC/HEIF', MAX_FALLBACK_IMAGE_PIXELS);
     const jpegBuf = await downscaleToSafeJpeg(buffer);
     return { mimeType: 'image/jpeg', buffer: jpegBuf };
   }
@@ -1127,7 +1248,10 @@ async function callGeminiWithRetry(params: {
     ? `Re-read this receipt photo and return ONE complete, valid JSON object matching the exact response schema. Default currency hint if not printed: ${currencyHint}. Output raw JSON only with no markdown fences, comments, or truncation.`
     : `Read this receipt image carefully. Default currency hint if not printed on the slip: ${currencyHint}. Return only the structured JSON object.`;
 
-  while (true) {
+  const maxAttempts = 1 + Math.min(1, Math.max(0, retryBudget.max));
+  let lastError: unknown;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     try {
       return await runWithTimeout(
         ai.interactions.create({
@@ -1162,6 +1286,7 @@ async function callGeminiWithRetry(params: {
         )} seconds. Tap Retry or use Enter Manually.`
       );
     } catch (err) {
+      lastError = err;
       const info = getErrorInfo(err);
       const retryable = info.status === 429 || info.status === 503 || info.status === 500;
       const canConsumeRetry = retryable && retryBudget.used < retryBudget.max;
@@ -1183,6 +1308,37 @@ async function callGeminiWithRetry(params: {
       await new Promise((resolve) => setTimeout(resolve, 650 * retryBudget.used));
     }
   }
+
+  throw lastError instanceof Error
+    ? lastError
+    : new Error('Receipt parser failed after maximum allowed attempts.');
+}
+
+const coreUserRateBuckets = new Map<string, { count: number; resetAt: number }>();
+let activeGeminiScanCount = 0;
+
+function checkCoreCallerRateLimit(callerUid: string): boolean {
+  const now = Date.now();
+  for (const [uidKey, bucket] of coreUserRateBuckets.entries()) {
+    if (bucket.resetAt <= now) {
+      coreUserRateBuckets.delete(uidKey);
+    }
+  }
+  while (coreUserRateBuckets.size >= CORE_RATE_LIMIT_MAX_KEYS) {
+    const oldest = coreUserRateBuckets.keys().next().value;
+    if (oldest === undefined) break;
+    coreUserRateBuckets.delete(oldest);
+  }
+  const existing = coreUserRateBuckets.get(callerUid);
+  if (!existing || existing.resetAt <= now) {
+    coreUserRateBuckets.set(callerUid, { count: 1, resetAt: now + CORE_RATE_LIMIT_WINDOW_MS });
+    return true;
+  }
+  if (existing.count >= CORE_RATE_LIMIT_MAX_PER_USER) {
+    return false;
+  }
+  existing.count += 1;
+  return true;
 }
 
 export interface ReceiptParseResponse {
@@ -1191,13 +1347,34 @@ export interface ReceiptParseResponse {
 }
 
 export async function parseReceiptBufferCore(params: {
+  callerUid: string;
   buffer: Buffer;
   mimetype?: string;
   originalname?: string;
   currency?: string;
   highAccuracy?: boolean;
 }): Promise<ReceiptParseResponse> {
-  const { buffer, mimetype, originalname } = params;
+  const { callerUid, buffer, mimetype, originalname } = params;
+
+  if (typeof callerUid !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(callerUid)) {
+    return {
+      status: 401,
+      body: {
+        error: 'Please sign in with a verified Google account before scanning a receipt.',
+        code: 'CLIENT_NOT_SIGNED_IN',
+      },
+    };
+  }
+
+  if (!checkCoreCallerRateLimit(callerUid)) {
+    return {
+      status: 429,
+      body: {
+        error: 'Too many receipt scan requests for this account. Please wait a minute and try again.',
+        code: 'RATE_LIMITED',
+      },
+    };
+  }
 
   if (!buffer || buffer.length === 0) {
     return {
@@ -1317,6 +1494,17 @@ export async function parseReceiptBufferCore(params: {
   // Cap automatic retries per bill at 1 retry on the default Flash-Lite model; never auto-escalate
   const retryBudget = { used: 0, max: highAccuracy ? 0 : 1 };
 
+  if (activeGeminiScanCount >= MAX_CONCURRENT_GEMINI_CALLS) {
+    return {
+      status: 429,
+      body: {
+        error: 'Receipt scanner is currently handling multiple bills. Please retry in a few seconds.',
+        code: 'RATE_LIMITED',
+      },
+    };
+  }
+
+  activeGeminiScanCount += 1;
   try {
     const ai = new GoogleGenAI({
       apiKey,
@@ -1510,5 +1698,7 @@ export async function parseReceiptBufferCore(params: {
         model: initialModel,
       },
     };
+  } finally {
+    activeGeminiScanCount = Math.max(0, activeGeminiScanCount - 1);
   }
 }
